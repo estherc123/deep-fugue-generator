@@ -1,0 +1,29 @@
+# Generator v8: v7 (same data, size, training) plus the key-area features
+# (area / next_area / to_area, keyareas.py): the planner decides key areas,
+# the local key (`key`) carries tonicizations. key_dropout trains the model to
+# work from the area alone when the plan leaves the local key open.
+seed: 0
+out: data/models/generator_v8.pt
+baroque: true
+labels: true
+plan_dropout: 0.3
+chord_dropout: 0.3
+key_dropout: 0.25
+
+model:
+  d: 512
+  layers: 10
+  heads: 8
+  ctx: 2048
+  dropout: 0.2
+
+optim:
+  lr: 2.5e-4
+  weight_decay: 0.1
+  warmup: 400
+  batch: 16
+  max_steps: 40000
+
+log_every: 100
+eval_every: 500
+patience: 8

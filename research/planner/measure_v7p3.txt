@@ -1,0 +1,13 @@
+40 fugues, 3 forbidden-rule breaks in all (0.07 per fugue; target <= 0.2)
+compositions_v7p3: music chords in the planned key 91.5%; in the 6 bars after the first entry 93.4%
+['data/review/compositions_v7p3'] semitone clash per beat 0.0682 6097
+data/review/compositions_v7p3 1109 0.046
+data/review/compositions_v7p3 free notes out-of-key 0.0076 35691
+compositions_v7p3                          cross%  0.43  unison%  2.78  repeat%  3.19  multi_repeat_steps%  0.33  (n=40)
+compositions_v7p3: heard key area = planned in 83.3% of 1983 bars
+compositions_v7p3 (40 fugues, 1984 bars)
+  planned key                        changes/10 bars 1.51  median region  4.0 bars  mean  5.9  <=2 bars 30.4%  >=8 bars 21.5%
+  heard key (local_keys)             changes/10 bars 2.32  median region  3.0 bars  mean  4.0  <=2 bars 49.3%  >=8 bars 13.0%
+  heard key areas (keyareas)         changes/10 bars 0.69  median region  8.0 bars  mean 11.2  <=2 bars  4.0%  >=8 bars 51.4%
+compositions_v7p3 (40 pieces): bars 52, length 20.4 subjects; areas 4.8 (0.70 changes/10 bars, median area 7.0 bars); entries 11.4 (3.8/area, answers 1.4, strettos 0.5); episodes 31% of bars; cadences 2.1; pedals 1.4
+   areas visited: i 38, v 20, I 18, vi 17, V 14, iv 13, iii 12, III 9, VII 6, ii 2

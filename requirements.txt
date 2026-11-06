@@ -25,3 +25,7 @@ pyarrow==21.0.0           # parquet exports (§20.6)
 # CUDA build for RTX 5090 (Blackwell, sm_120 needs CUDA >= 12.8). Install with:
 #   pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cu128
 torch==2.11.0
+
+# --- form planner as a decision model (llm_planner.py: Qwen3-4B + LoRA) -------
+transformers==5.22.1
+peft==0.21.2

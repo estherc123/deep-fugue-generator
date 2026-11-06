@@ -1,0 +1,22 @@
+== data/review/compositions_v8p
+40 fugues, 4 forbidden-rule breaks in all (0.10 per fugue; target <= 0.2)
+compositions_v8p: music chords in the planned key 92.6%; in the 6 bars after the first entry 92.1%
+['data/review/compositions_v8p'] semitone clash per beat 0.0547 5939
+data/review/compositions_v8p 1073 0.041
+data/review/compositions_v8p free notes out-of-key 0.0066 37352
+compositions_v8p                           cross%  0.29  unison%  2.68  repeat%  4.38  multi_repeat_steps%  0.76  (n=40)
+compositions_v8p (40 fugues, 1924 bars)
+  planned key                        changes/10 bars 1.52  median region  4.0 bars  mean  5.8  <=2 bars 30.1%  >=8 bars 21.4%
+  heard key (local_keys)             changes/10 bars 2.24  median region  3.0 bars  mean  4.1  <=2 bars 45.6%  >=8 bars 11.9%
+  heard key areas (keyareas)         changes/10 bars 0.71  median region  7.5 bars  mean 10.9  <=2 bars  7.4%  >=8 bars 50.0%
+== data/review/compositions_v7b
+40 fugues, 1 forbidden-rule breaks in all (0.03 per fugue; target <= 0.2)
+compositions_v7b: music chords in the planned key 92.8%; in the 6 bars after the first entry 92.8%
+['data/review/compositions_v7b'] semitone clash per beat 0.0633 5212
+data/review/compositions_v7b 1194 0.059
+data/review/compositions_v7b free notes out-of-key 0.0042 30633
+compositions_v7b                           cross%  0.38  unison%  2.78  repeat%  3.94  multi_repeat_steps%  0.48  (n=40)
+compositions_v7b (40 fugues, 1682 bars)
+  planned key                        changes/10 bars 1.99  median region  4.0 bars  mean  4.5  <=2 bars 28.3%  >=8 bars 13.4%
+  heard key (local_keys)             changes/10 bars 3.19  median region  2.0 bars  mean  2.9  <=2 bars 55.1%  >=8 bars  3.6%
+  heard key areas (keyareas)         changes/10 bars 1.10  median region  7.0 bars  mean  7.5  <=2 bars  3.1%  >=8 bars 38.7%

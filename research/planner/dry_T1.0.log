@@ -1,0 +1,21 @@
+Loading weights:   0%|          | 0/398 [00:00<?, ?it/s]Loading weights: 100%|██████████| 398/398 [00:00<00:00, 14313.56it/s]
+bach_wtc1_fugue_02 1 36 ended at bar 39 27 decisions
+bach_wtc1_fugue_02 2 33 ended at bar 32 19 decisions
+bach_wtc1_fugue_03 1 35 ended at bar 36 27 decisions
+bach_wtc1_fugue_03 2 36 ended at bar 37 28 decisions
+bach_wtc2_fugue_01 1 53 ended at bar 46 15 decisions
+bach_wtc2_fugue_01 2 56 ended at bar 20 15 decisions
+bach_wtc2_fugue_17 1 39 ended at bar 53 45 decisions
+bach_wtc2_fugue_17 2 40 ended at bar 55 46 decisions
+bach_wtc2_fugue_19 1 35 ended at bar 36 25 decisions
+bach_wtc2_fugue_19 2 36 ended at bar 51 39 decisions
+bach_wtc2_fugue_22 1 56 ended at bar 59 25 decisions
+bach_wtc2_fugue_22 2 53 ended at bar 62 37 decisions
+kernscores-organ_O08C 1 45 ended at bar 45 21 decisions
+kernscores-organ_O08C 2 47 ended at bar 51 36 decisions
+kernscores-organ_VNoordt_F1 1 48 ended at bar 46 25 decisions
+kernscores-organ_VNoordt_F1 2 44 ended at bar 49 37 decisions
+kernscores-organ_bwv533 1 44 ended at bar 45 25 decisions
+kernscores-organ_bwv533 2 41 ended at bar 44 27 decisions
+kernscores-organ_bwv543 1 64 ended at bar 64 19 decisions
+kernscores-organ_bwv543 2 58 ended at bar 61 35 decisions

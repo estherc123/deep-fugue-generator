@@ -1,7 +1,45 @@
-# Handoff: fugue generator (2026-11-05)
+# Handoff: fugue generator (2026-11-05, updated 2026-11-06)
 
 Read this first, then `progress/generator.md` (the full history with every
 table), then the code paths below. Branch: `corrupted-bach-pairs`.
+
+## 0. Latest (2026-11-06): key areas and the decision-model planner
+
+The owner's plan for the form level: a trained decision model (with thinking
+ability) that, given the past key areas, the current key area and the elements
+in it, plus what the music actually sounds like, decides the next element from
+a bounded list; later RL on the owner's preferences. Built this session
+(details and tables: `progress/generator.md`, "v8p"):
+
+| Piece | File |
+|---|---|
+| Key-area segmenter (Viterbi over Krumhansl, calibrated on DCML `localkey`) | `keyareas.py`; `tools/metrics/keyregions.py`, `areafollow.py` |
+| Decision language, Bach trajectories, state text, decisions -> form | `decisions.py` |
+| The planner: Qwen3-4B + LoRA, imitation of Bach's decisions | `llm_planner.py`, adapter `data/models/planner_llm_v1/`, base `data/models/llm/Qwen3-4B/` |
+| Closed loop: planner one element ahead, notes composed behind it | `compose3.py`; `tools/metrics/compose_set3.sh` (40 fugues, 13 min) |
+| Plans without notes, form statistics | `plan_dryrun.py`; `tools/metrics/planstats.py` |
+| Note model with key-area features (`area`, `next_area`, `to_area`) | `config/generator_v8.yaml`, `data/models/generator_v8_dpo.pt` |
+
+```bash
+CUDA_VISIBLE_DEVICES=0 PYTHONPATH=src .venv/bin/python -m fugue_data.generator.compose3 \
+  --subject-from bach_wtc1_fugue_02 --seed 1 --samples 2 --out data/review/compositions_x \
+  [--model data/models/generator_v7_dpo_b.pt] [--planner bach] [--bars 40|template|planner]
+```
+
+- Page sets to compare by ear (not heard yet): "composed v8p (new planner, v8
+  notes)" = `compositions_v8p3`, "composed v7p (new planner, v7 notes)" =
+  `compositions_v7p3`, against "composed v7 (preferred)". v7p isolates the
+  planner (same note model as the preferred set).
+- `compose2` and the template planner are unchanged and still reproduce v7b
+  exactly (checked: forced notes and planned key identical).
+- Each compose3 sample is its own folder `<pid>_s<seed>v<k>` with `generated_1`
+  (its own plan); `planner_log.json` holds every state the planner read.
+- Planner sampling: temperature 1.0 (lower collapses it into ENTRY/EPISODE loops).
+- `pip install transformers peft` was added to `.venv` (torch untouched).
+- Next, in order: owner's verdict; then the open items at the end of the v8p
+  section in progress/generator.md (the planner has never seen drift, so it
+  cannot yet react to the Heard line; collecting the owner's A/B choices on
+  plans is the training signal for that).
 
 ## 1. The goal and the owner's rules
 

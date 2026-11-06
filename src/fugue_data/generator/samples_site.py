@@ -43,6 +43,13 @@ def _desc(label: str, pid: str, meta: dict, plan_txt: str | None = None) -> str:
         return (f"{label}. An original subject (not from any Bach piece). Top: the plan's "
                 f"skeleton only (the entries and pedals it wrote in). Bottom: the finished fugue. "
                 f"The form planner chose the form: {form}.")
+    if meta.get("plan_source") == "decision planner":
+        form = (plan_txt or "").split("\n\ndecisions:")[0].strip().replace("\n", "; ")
+        return (f"{label}. Composed from the subject of {pid} alone (Bach's own fugue on it is on "
+                f"top; it was held out of training). The decision planner (a fine-tuned LLM) chose "
+                f"the form one element at a time while the music was being written, reading the key "
+                f"areas so far, the current area and what the music actually sounded like: {form}. "
+                f"Key areas change only where it decided; answers inside an area are tonicizations.")
     if meta.get("plan_source") == "planner":
         form = (plan_txt or "").strip().replace("\n", "; ")
         return (f"{label}. Composed from the subject of {pid} alone (Bach's own fugue on it is on "

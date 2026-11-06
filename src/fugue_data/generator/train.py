@@ -45,7 +45,7 @@ def _repo_root() -> Path:
 CHORD_FEATS = ("chord", "next_chord", "bass", "active")
 
 
-def _music_arrays(p: dict, plan: bool, chords: bool = True):
+def _music_arrays(p: dict, plan: bool, chords: bool = True, local_key: bool = True):
     """Flatten a piece time-major into tokens + per-position features."""
     n, nv = p["n_steps"], p["nv"]
     tok = p["grid"].reshape(-1).astype(np.int64)
@@ -55,8 +55,9 @@ def _music_arrays(p: dict, plan: bool, chords: bool = True):
         f[k][:] = np.repeat(p["feats"][k], nv)
     f["seg"][:] = SEG["music"]
     if plan:
-        for k in ("key", "next_key", "to_key"):
-            f[k][:] = np.repeat(p[k], nv)
+        for k in ("key", "next_key", "to_key", "area", "next_area", "to_area"):
+            if k in p and (local_key or k.endswith("area")):
+                f[k][:] = np.repeat(p[k], nv)
         f["seq"][:] = p["seq"].reshape(-1)
         if chords:
             for k in ("chord", "next_chord", "bass"):
@@ -77,7 +78,7 @@ def _music_arrays(p: dict, plan: bool, chords: bool = True):
 
 
 def build_sequence(p: dict, start_step: int, ctx: int, shift: int, plan: bool,
-                   chords: bool = True):
+                   chords: bool = True, local_key: bool = True):
     """(tokens, features, loss_mask) of length <= ctx + 1, starting at a step."""
     tonic = (p["tonic"] + shift) % 12
     use_plan = plan and p["has_plan"]
@@ -90,7 +91,7 @@ def build_sequence(p: dict, start_step: int, ctx: int, shift: int, plan: bool,
     pre += [STOI["<SEP>"]]
     pre_seg += [SEG["prefix"]]
 
-    tok, f = _music_arrays(p, plan, chords)
+    tok, f = _music_arrays(p, plan, chords, local_key)
     nv = p["nv"]
     room = ((ctx + 1 - len(pre)) // nv) * nv
     a = start_step * nv
@@ -251,7 +252,9 @@ def train(cfg: dict, root: Path | None = None) -> dict:
                 shift = 0
             plan = rng.random() >= cfg["plan_dropout"]
             chords = rng.random() >= cfg.get("chord_dropout", 0.0)
-            items.append(build_sequence(p, start, ctx, shift, plan, chords))
+            # key_dropout: the local key (tonicization) unknown, the key area kept
+            lk = rng.random() >= cfg.get("key_dropout", 0.0)
+            items.append(build_sequence(p, start, ctx, shift, plan, chords, lk))
         x, fx, y = collate(items, ctx, dev)
         for g in opt.param_groups:
             g["lr"] = lr_at(step)

@@ -338,3 +338,145 @@ rest 9-14% vs 20-32%).
 **Owner verdict (2026-11-05):** v7 sounds "much more pleasant and musical" than v7c. `UNISON_PEN`
 back to 1.5 (code reproduces v7). Lesson: a global weight that moves a metric toward Bach can hurt
 the sound; fix the bar-32 shadowing locally instead. Handoff for the next session: `HANDOFF.md`.
+
+## v8p: key areas and a decision-model planner (2026-11-06)
+
+Owner's plan: a trained decision model (with some thinking ability) plans the
+next form element from what has been planned and what has actually been
+composed; one model reads the past key areas, the current key area, and the
+elements in it. Later: RL from the owner's preferences.
+
+**1. Key areas are measured, not guessed** (`keyareas.py`, `tools/metrics/keyregions.py`).
+The note model's `key` feature (`local_keys`, a 3-bar Krumhansl window per bar)
+changes about every 2 bars on Bach: every tonicization counts as a key change.
+New: per-bar Krumhansl scores, Viterbi with a cost for changing key (more for
+distant keys) and a bonus for a detected cadence. Calibrated on the DCML experts'
+`localkey` labels (457 Baroque pieces, 17k bars): 72-73% of bars right vs 53% for
+the bar-wise window, 0.8 changes/10 bars vs the experts' 0.83. On fugues the
+switch cost is lowered to 1.5 (fugues modulate more; matches 63% of the Algomus
+expert cadence keys vs 57% at 2.0). An entry-level bonus (an entry names its
+key) made it worse and is off.
+
+| per 10 bars / median region | Bach fugues | v7 (40 fugues) |
+|---|---|---|
+| `local_keys` (the training `key` feature) | 4.20 / 2 bars | heard 3.19 / 2 |
+| key areas (keyareas) | 1.07 / 6 bars | heard 1.00 / 7 |
+| v7's planned `key` (template + answers + episode pivots) | | 1.99 / 4 (28% of regions <= 2 bars) |
+
+The music v7 makes already moves between key areas at about Bach's pace; what
+was off is the conditioning: trained on a key that jumps every 2 bars, fed a
+plan in between.
+
+**2. Note model v8** (`config/generator_v8.yaml`): v7's data, size and training
+plus three features, `area`, `next_area`, `to_area` (the key area from
+`keyareas`, and a warning of the next real modulation). `key` stays the local
+key (the tonicization). `key_dropout` 0.25 trains it to work from the area
+alone. Validation ppl 1.508 (v7 1.514); WTC free notes 1.531 (v7 1.500).
+`generator_v8_dpo.pt`: the same DPO as v7_dpo_b (Bach's continuation preferred,
+lr 5e-7, kept at step 50). Old checkpoints ignore the new features.
+
+**3. The decision language** (`decisions.py`). One line per decision:
+`LENGTH`, `AREA <numeral>`, `ENTRY v= kind=subject|answer|inverted|stretto [d= iv=]`,
+`EPISODE bars= seq= rest=`, `CADENCE PAC|IAC|HC`, `PEDAL tonic|dominant bars=`,
+`CODA bars=`. The note model's `area` changes only at AREA; an answer inside
+an area is a tonicization (its span's local key is the area's dominant).
+A `Timeline` places decisions in time, refuses illegal ones, writes the
+state text the planner reads, and turns the decisions into the `form` that
+`realise_plan` already takes (so realisation, harmony planning and the sampler
+are unchanged; plan_form's template path reproduces v7b exactly). Bach's
+trajectories come from the labels: 120 fugues (101 train / 9 validation / 10
+test), 4.6k decisions; key areas from keyareas, an area boundary inside an
+episode splits it (EPISODE, AREA, EPISODE: the episode carries the modulation),
+transient areas fold into the next. Bach per fugue: 8.6 areas (0.86 changes/10
+bars, median 6 bars), 2.6 entries per area, episodes 41% of bars.
+
+State text (what the planner reads, every decision): subject, voices, meter,
+planned length and position; every key area so far (key, bars, entries,
+episodes, its cadence); the current area (fifths from home, farthest so far,
+bars in it) and its elements; entries per voice; and in the closed loop a
+"Heard:" line, the key area the composed music actually sounds in (keyareas on
+the notes) vs the planned one.
+
+**4. The planner** (`llm_planner.py`): Qwen3-4B (Apache-2.0, has a thinking
+mode), LoRA r=32, imitation of Bach's decisions, 3 epochs (33 min, GPU 1).
+Targets carry an empty <think></think>: there is no reasoning to imitate yet;
+the slot is for RL on the owner's preferences later. Held-out decisions
+(validation fugues, greedy): the right kind of decision 59%, exact line 21%
+(voice choices are free; CADENCE/PEDAL are rarely predicted greedily). Sampled
+at T=1.0 (T<1 sharpens an imitation policy into ENTRY/EPISODE loops; a first
+T=0.8 piece did exactly that), plans for the 10 test subjects x 2 seeds
+(`plan_dryrun.py`, `planstats.py`):
+
+| per fugue | LLM plans T=1.0 | Bach | v7 template |
+|---|---|---|---|
+| key-area changes / 10 bars | 0.68 | 0.86 | 0.89 |
+| median area | 6 bars | 6 bars | (mean 9) |
+| entries per area | 3.6 | 2.6 | 1.9 |
+| answers / strettos | 0.2 / 0.8 | 1.8 / 1.3 | 2.9 / 0.5 |
+| episodes, share of bars | 38% | 41% | 40% |
+| pedals | 1.3 | 1.3 | 0.6 |
+
+Safety rails (Timeline.legal): no CODA before 75% of the planned length (one
+dry-run plan ended at bar 20 of 56), a stretto must start inside the entry it
+follows; `prune_strettos` checks a stretto against every entry it overlaps
+(not only its leader) and drops it if every octave placement breaks a
+forbidden rule (a three-voice stretto chain gave written-in parallel octaves);
+past 130% of the planned length a rule fallback steers home and ends.
+Length is the caller's choice (`--bars`, default: the template plan's length
+for that subject and seed, for a like-for-like A/B): left to the planner it
+chose 103 bars for I/2's 2-bar subject (the training set's organ fugues are long).
+
+**5. Closed loop** (`compose3.py`). The planner commits element n+1; the note
+model composes up to the bar where n+1 starts (the lookahead features already
+point at it); the planner reads the piece again, with the heard key, and
+decides on. Each sample is its own piece with its own plan
+(`<name>v<k>/generated_1.*`). Replaying Bach's own II/22 decisions through it
+(v8): 105 bars, no forbidden break.
+Fixes found on the way: a decision-plan stretto follower was not placed in its
+own register (a bass entry at soprano pitch: 11 bass crossings) -> `_place`;
+the sampler's parallel mask started each chunk with no memory -> `warm_mask`
+(replays the last 2 bars; opt-in, compose2 unchanged); a coda straight after
+an AREA decision (no final entry in the home key: 2 weak final cadences) ->
+CODA needs an entry in the final home area; `review_compositions` reads a
+compose3 plan back instead of re-planning.
+
+**6. Results** (10 held-out subjects x seeds 1, 2 x 2 samples; each compose3
+sample has its own plan; lengths = the template's; 13 min per set on 2 GPUs):
+
+| 40 fugues | v8p3 (planner + v8) | v7p3 (planner + v7 notes) | v7b (template, preferred) | Bach |
+|---|---|---|---|---|
+| forbidden breaks / fugue | 0.07 | 0.07 | 0.03 | <= 0.2 |
+| heard key area = planned (bars) | 83.7% | 83.3% | 76.9% (vs planned key) | |
+| heard key-area changes / 10 bars | 0.79 | 0.69 | 1.10 | 1.07 |
+| planned area changes / 10 bars | 0.73 | 0.70 | 0.89 | 0.86 |
+| entries per area / strettos per fugue | 3.5 / 0.3 | 3.8 / 0.5 | 1.9 / 0.5 | 2.6 / 1.3 |
+| episodes, share of bars | 31% | 31% | 40% | 41% |
+| chords in planned key | 92.5% | 91.5% | 92.8% | 84.6% |
+| semitone clash per beat | 5.3% | 6.8% | 6.3% | 7.0% |
+| two-voice dissonant beats | 0.038 | 0.046 | 0.059 | 0.18 |
+| free notes out of key | 0.66% | 0.76% | 0.42% | 5.9% |
+| neighbour unisons | 2.73% | 2.78% | 2.78% | 1.55% |
+
+Reading: the planner's key areas are followed more closely (84% vs 77%), with
+v7's notes as well as v8's, so that gain is the planner's (key changes only
+where it decides; no answer-span or episode-start jumps). It modulates less
+often than Bach (0.73 vs 0.86 planned) and stays longer in each area (3.5
+entries per area vs 2.6), with fewer episodes (31% vs 41%) and few strettos
+(0.3 vs 1.3: stretto_options is narrow and prune_strettos drops chains). The
+note-level metrics hold. Not yet heard by the owner: page sets "composed v8p
+(new planner, v8 notes)" and "composed v7p (new planner, v7 notes)" next to
+"composed v7 (preferred)".
+
+**Open:**
+- Imitation only: Bach's trajectories never disagree with what they "hear"
+  (the plan is read off the music), so the planner has never seen drift and
+  has not learned to react to the Heard line. That needs the owner's
+  preferences (RL/DPO on decisions) or synthetic drift.
+- The thinking slot is empty (no reasoning to imitate). Options: let RL use it,
+  or distil short rationales.
+- Trajectory extraction: in 29 of 120 Bach fugues the last area boundary falls
+  after the final entry (so CODA follows an AREA with no entry): snap it to the
+  final entry's start before retraining.
+- Pacing knobs if the owner wants more motion: sample the AREA decision with a
+  higher temperature, or add Bach's modulation rate to the state text.
+- LENGTH is the caller's (`--bars`); left to the model it overshoots on short subjects.

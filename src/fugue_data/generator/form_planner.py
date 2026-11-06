@@ -343,15 +343,12 @@ def plan_form(subject, meter, mode, tonic, nv, rng, groups=None) -> dict:
 # --------------------------------------------------------------------------- #
 # Realisation into a piece dict
 # --------------------------------------------------------------------------- #
-def realise_plan(form: dict, subject, rng, piece_id="planned") -> dict:
-    meter = tuple(form["meter"])
-    mode, tonic, nv, n = form["mode"], form["tonic"], form["nv"], form["n_steps"]
-    bar, beat = form["bar"], form["beat"]
+def entry_pitches(form: dict, subject) -> list[list[int]]:
+    """The written-in pitches of every entry (realise_plan's entry lines)."""
+    mode, tonic, nv = form["mode"], form["tonic"], form["nv"]
     centres = CENTRES[nv]
-    s_on = subject[0][0]
-    voices = {v: [] for v in range(nv)}
-    ann = []
-    entry_notes = []                           # (start_step, midi) for harmony emissions
+    voices_pitch_cache = {}
+    out = []
     for k, e in enumerate(form["entries"]):
         kd, kmin = e["key"]
         kmode = "minor" if kmin else "major"
@@ -374,11 +371,90 @@ def realise_plan(form: dict, subject, rng, piece_id="planned") -> dict:
             lead = form["entries"][e["leader"]]
             lp = voices_pitch_cache[e["leader"]]
             pitches = diatonic_shift(lp, (tonic + kd) % 12, kmin, e["interval"])
+            if form.get("areas"):
+                # decision plans may follow any voice: keep the line in its own register
+                pitches = _place(pitches, centres[e["voice"]])
         else:
             pitches = _place(realise(subject, tonic, mode, kd, kmode, centres[e["voice"]]),
                              centres[e["voice"]])
-        if k == 0:
-            voices_pitch_cache = {}
+        pitches = [m + 12 * e.get("octave", 0) for m in pitches]
+        voices_pitch_cache[k] = pitches
+        out.append(pitches)
+    return out
+
+
+def prune_strettos(form: dict, subject) -> dict:
+    """Decision plans: a stretto is checked against every entry it overlaps
+    (stretto_options checks only leader and follower); octave shifts are
+    tried; a stretto that still breaks a forbidden rule is dropped."""
+    from .bach_rules import FORBIDDEN, check
+    from .encode import MIDI_LO, NOTE0, STOI
+    S = form["subject_steps"]
+    s_on = subject[0][0]
+    rel = [(int((o - s_on) * STEPS_PER_Q), int(d * STEPS_PER_Q)) for o, d, _ in subject]
+    meter, tonic, mode = tuple(form["meter"]), form["tonic"], form["mode"]
+
+    def bad_pair(a, pa, b, pb):
+        lo, hi = min(a["start"], b["start"]), max(a["start"], b["start"]) + S
+        upper, lower = ((a, pa), (b, pb)) if a["voice"] < b["voice"] else ((b, pb), (a, pa))
+        g = np.full((hi - lo, 2), STOI["REST"], dtype=np.int16)
+        for col, (e, pp) in enumerate((upper, lower)):
+            for (s_, d_), m in zip(rel, pp):
+                t = e["start"] - lo + s_
+                g[t, col] = NOTE0 + m - MIDI_LO
+                g[t + 1:t + d_, col] = STOI["HOLD"]
+        st = max(a["start"], b["start"]) - lo
+        hits = check(g, meter=meter, tonic=tonic, mode=mode, start=st)
+        if any(h[0] in FORBIDDEN and h[0] not in ("final_cadence", "range") for h in hits):
+            return True
+        return any(g[t, 0] < g[t, 1] for t in range(st, hi - lo)
+                   if g[t, 0] >= NOTE0 and g[t, 1] >= NOTE0)
+
+    ents = form["entries"]
+    keep = list(range(len(ents)))
+    for k, e in enumerate(ents):
+        if e["kind"] != "stretto":
+            continue
+        ok = False
+        for octv in (0, -1, 1):
+            e["octave"] = octv
+            P = entry_pitches(form, subject)
+            others = [j for j in keep if j < k and ents[j]["start"] < e["start"] + S and e["start"] < ents[j]["start"] + S]
+            if not any(bad_pair(e, P[k], ents[j], P[j]) for j in others):
+                ok = True
+                break
+        if not ok:
+            e["octave"] = 0
+            keep.remove(k)
+    if len(keep) < len(ents):
+        new_index = {j: i for i, j in enumerate(keep)}
+        out = []
+        for j in keep:
+            e = dict(ents[j])
+            if e["kind"] == "stretto":
+                if e["leader"] in new_index:
+                    e["leader"] = new_index[e["leader"]]
+                else:
+                    e["kind"] = "subject"
+                    e.pop("leader", None)
+            out.append(e)
+        form = {**form, "entries": out, "pruned_strettos": len(ents) - len(keep)}
+    return form
+
+
+def realise_plan(form: dict, subject, rng, piece_id="planned") -> dict:
+    meter = tuple(form["meter"])
+    mode, tonic, nv, n = form["mode"], form["tonic"], form["nv"], form["n_steps"]
+    bar, beat = form["bar"], form["beat"]
+    centres = CENTRES[nv]
+    s_on = subject[0][0]
+    voices = {v: [] for v in range(nv)}
+    ann = []
+    entry_notes = []                           # (start_step, midi) for harmony emissions
+    all_pitches = entry_pitches(form, subject)
+    voices_pitch_cache = {}
+    for k, e in enumerate(form["entries"]):
+        pitches = all_pitches[k]
         voices_pitch_cache[k] = pitches
         shift = Fraction(e["start"], STEPS_PER_Q) - s_on
         for (o, d, _), m in zip(subject, pitches):
@@ -412,7 +488,19 @@ def realise_plan(form: dict, subject, rng, piece_id="planned") -> dict:
                 int((subject[k][0] - subject[0][0]) * STEPS_PER_Q)
             for s in range(e["start"] + head, min(n, e["start"] + form["subject_steps"])):
                 key_rel[s] = (7, mode == "minor")
-    for sec in form["sections"]:
+    areas = form.get("areas")              # decided key areas (decisions.py): [(start, key)]
+    area_rel = None
+    if areas:
+        area_rel = [(0, mode == "minor")] * n
+        for i, (a0, k) in enumerate(areas):
+            a1 = areas[i + 1][0] if i + 1 < len(areas) else n
+            for s in range(a0, min(a1, n)):
+                area_rel[s] = tuple(k)
+        # the local key is the area, except where an answer tonicizes its fifth (below)
+        for s in range(n):
+            if key_rel[s][0] == 0 and key_rel[s][1] == (mode == "minor"):
+                key_rel[s] = area_rel[s]
+    for sec in ([] if areas else form["sections"]):
         if sec["type"] == "entries":
             for s in range(sec["start"], sec["end"]):
                 key_rel[s] = sec["key"]
@@ -433,6 +521,9 @@ def realise_plan(form: dict, subject, rng, piece_id="planned") -> dict:
                 key_rel[s_] = ak
     p["key"] = np.array([1 + 2 * d + int(mn) for d, mn in key_rel], dtype=np.int16)
     p["next_key"], p["to_key"] = key_lookahead(p["key"])
+    if area_rel is not None:
+        p["area"] = np.array([1 + 2 * d + int(mn) for d, mn in area_rel], dtype=np.int16)
+        p["next_area"], p["to_area"] = key_lookahead(p["area"])
     keys_abs = [((tonic + d) % 12, bool(mn)) for d, mn in key_rel]
 
     # ---- harmony ---------------------------------------------------------- #
@@ -472,6 +563,11 @@ def realise_plan(form: dict, subject, rng, piece_id="planned") -> dict:
             continue
         tq = ("min",) if kmin else ("maj",)
         # chords are relative to the local key: the cadence key is the key there
+        if c["type"] == "HC":
+            put(u, S_(7, ("maj",), (0,)))
+            put(u - 1, S_(2, ("min", "hdim7", "dim", "min7"), (0, 1)) | S_(5, ("maj", "min"), (0, 1))
+                | S_(0, tq, (0, 1)))
+            continue
         if c["type"] == "HC_before":
             put(u - 1, S_(7, ("maj", "dom7"), (0,)))
             put(u - 2, S_(7, ("maj", "dom7"), (0,)) | S_(2, ("min", "hdim7", "dim"), (0, 1)) | S_(5, ("maj", "min"), (0, 1)))

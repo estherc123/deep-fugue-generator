@@ -39,13 +39,13 @@ from .train import build_sequence, collate
 
 ROOT = Path(__file__).resolve().parents[3]
 KEYS = ("role", "to_entry", "to_cad", "cad_key", "pedal", "pnote", "epc", "key", "next_key",
-        "to_key", "seq", "chord", "next_chord", "bass", "active")
+        "to_key", "seq", "chord", "next_chord", "bass", "active", "area", "next_area", "to_area")
 
 
 def _cut(p, end):
     return {**p, "n_steps": end, "grid": p["grid"][:end],
             "feats": {k: v[:end] for k, v in p["feats"].items()},
-            **{k: p[k][:end] for k in KEYS}}
+            **{k: p[k][:end] for k in KEYS if k in p}}
 
 
 def load_pairs(ctx: int, pairs_dir: Path | None = None) -> list[dict]:

@@ -57,11 +57,14 @@ FEATURES = {"voice": 7, "sub": 17, "beat": 17, "bar": 257, "prog": 33,
             "role": 6, "to_entry": 17, "to_cad": 17, "cad_key": 16, "pedal": 3,
             "seg": 4, "pnote": 90, "epc": 13, "key": 25,
             "next_key": 25, "to_key": 17, "seq": 10,
-            "chord": 110, "next_chord": 110, "bass": 14, "active": 3}
+            "chord": 110, "next_chord": 110, "bass": 14, "active": 3,
+            "area": 25, "next_area": 25, "to_area": 17}
 # chord / next_chord: 0 unknown, 1 silence, 2 + 12 * quality + root (relative
 # to the home tonic; qualities as labels.QUAL_NAMES). bass: 0 unknown, 1 none,
 # 2 + pitch class relative to the tonic. active (per voice): 0 unknown, 1 the
 # voice rests this bar, 2 it sounds (labels.texture).
+# area / next_area / to_area: the key *area* (keyareas.py, tonicizations folded
+# in), coded like key; `key` stays the bar-wise local key (the tonicization).
 ROLE = {"free": 1, "subject": 2, "answer": 3, "countersubject": 4}
 SEG = {"prefix": 1, "subject": 2, "music": 3}
 CAD_KEYS = ["I", "i", "II", "ii", "III", "iii", "IV", "iv", "V", "v", "VI", "vi",
@@ -129,6 +132,20 @@ def local_keys(grid: np.ndarray, bar_steps: int, tonic: int) -> np.ndarray:
                 if r > best[0]:
                     best = (r, 1 + 2 * ((t - tonic) % 12) + mi)
         out[b0:b0 + bar_steps] = best[1]
+    return out
+
+
+def area_feature(grid: np.ndarray, bar_steps: int, tonic: int, mode: str,
+                 cadences: list | None = None) -> np.ndarray:
+    """Per-step key area relative to the home tonic, coded like `local_keys`."""
+    from .keyareas import KEYS, piece_areas
+    from .labels import notes_from_grid
+    n = len(grid)
+    ks = piece_areas(notes_from_grid(grid), n, bar_steps, tonic, mode == "minor", cadences=cadences)
+    out = np.zeros(n, dtype=np.int16)
+    for b, k in enumerate(ks):
+        t, mi = KEYS[k]
+        out[b * bar_steps:(b + 1) * bar_steps] = 1 + 2 * ((t - tonic) % 12) + mi
     return out
 
 
@@ -357,6 +374,9 @@ def encode_piece(score: dict, split_row: dict, annotations: list[dict] | None,
             to_cad, cad_key, pedal = lab["to_cad"], lab["cad_key"], lab["pedal"]
     key = local_keys(grid, int(bar_q * STEPS_PER_Q), tonic_here)
     next_key, to_key = key_lookahead(key)
+    area = area_feature(grid, int(bar_q * STEPS_PER_Q), tonic_here, mode,
+                        (labels or {}).get("cadences"))
+    next_area, to_area = key_lookahead(area)
     seq = sequence_feature(grid, int(beat_q * STEPS_PER_Q))
     return {
         "piece_id": score["piece_id"], "split": split_row["split"],
@@ -369,6 +389,7 @@ def encode_piece(score: dict, split_row: dict, annotations: list[dict] | None,
         "has_plan": has_plan, "subject": subject_line, "dropped_notes": dropped,
         "pnote": pnote, "epc": epc,
         "key": key, "next_key": next_key, "to_key": to_key, "seq": seq,
+        "area": area, "next_area": next_area, "to_area": to_area,
         "chord": lab["chord"] if lab else np.zeros(n_steps, dtype=np.int16),
         "next_chord": lab["next_chord"] if lab else np.zeros(n_steps, dtype=np.int16),
         "bass": lab["bass"] if lab else np.zeros(n_steps, dtype=np.int16),

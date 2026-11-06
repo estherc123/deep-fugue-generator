@@ -425,7 +425,8 @@ def generate(model, p: dict, prompt_steps: int, n_samples: int, dev: str,
              copies: list | None = None, copy_bias: float = 0.0,
              density_target: float | None = None, density_weight: float = 0.5,
              climax: dict | None = None, final_chord: dict | None = None,
-             scale_penalty: float = 0.0, beat_chord_bias: float = 0.0) -> tuple[np.ndarray, dict]:
+             scale_penalty: float = 0.0, beat_chord_bias: float = 0.0,
+             warm_mask: int = 0) -> tuple[np.ndarray, dict]:
     """(n_samples, n_steps, nv) grids; the first prompt_steps are Bach's.
 
     With force_entries the plan's subject entries are written in note for note
@@ -583,6 +584,12 @@ def generate(model, p: dict, prompt_steps: int, n_samples: int, dev: str,
                    for c in (p["chord"][:n] if "chord" in p else np.zeros(n))]
     stats = {"forced_tokens": 0, "masked_choices": 0}
     music = lambda s, v: pre_len + s * nv + v
+    if pm is not None and warm_mask and prompt_steps > 1:
+        # continuing a piece (compose3 chunks): replay the mask over the last
+        # bars written, so its memory (previous attacks, onsets, pending
+        # resolutions) is what it would have been without the break
+        for s in range(max(1, prompt_steps - warm_mask), prompt_steps):
+            pm.start_step(toks[:, music(s - 1, 0):music(s - 1, 0) + nv], s)
     for s in range(prompt_steps, n):
         start = max(0, s - room_steps + 1)
         if pm is not None:
@@ -904,7 +911,7 @@ def main(argv=None) -> int:
              "feats": {k: v[:steps] for k, v in p["feats"].items()},
              **{k: p[k][:steps] for k in ("role", "to_entry", "to_cad", "cad_key", "pedal",
                                           "pnote", "epc", "key", "next_key", "to_key", "seq",
-                                          "chord", "next_chord", "bass", "active") if k in p}}
+                                          "chord", "next_chord", "bass", "active", "area", "next_area", "to_area") if k in p}}
 
     prompt = first_entry_end(p) if args.prompt == "first_entry" and p["has_plan"] else 0
     n_gen = max(args.samples, args.n_best)
