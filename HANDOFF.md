@@ -27,9 +27,12 @@ CUDA_VISIBLE_DEVICES=0 PYTHONPATH=src .venv/bin/python -m fugue_data.generator.c
 ```
 
 - Page sets to compare by ear (not heard yet): "composed v8p (new planner, v8
-  notes)" = `compositions_v8p3`, "composed v7p (new planner, v7 notes)" =
+  notes)" = `compositions_v8p3`, "composed v8p2 (planner v2, v8 notes)" =
+  `compositions_v8p5` (cleaner training trajectories: Bach-like key-area pacing,
+  more stretto, shorter episodes), "composed v7p (new planner, v7 notes)" =
   `compositions_v7p3`, against "composed v7 (preferred)". v7p isolates the
-  planner (same note model as the preferred set).
+  planner (same note model as the preferred set). compose3's default adapter is
+  still v1 (`planner_llm_v1`); pass `--adapter data/models/planner_llm_v2` for v2.
 - `compose2` and the template planner are unchanged and still reproduce v7b
   exactly (checked: forced notes and planned key identical).
 - Each compose3 sample is its own folder `<pid>_s<seed>v<k>` with `generated_1`

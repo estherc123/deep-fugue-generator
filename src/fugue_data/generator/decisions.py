@@ -410,9 +410,17 @@ class Timeline:
         cads = [{"step": c["step"], "type": c["type"], "key": c["key"]} for c in self.cadences
                 if c["step"] < n - bar]
         cads.append({"step": n - beat, "type": "final", "key": home, "picardy": bool(extra and extra.get("picardy"))})
-        pedals = [dict(q) for q in self.pedals]
-        for q in pedals:
-            q["end"] = min(q["end"], n)
+        # pedals end before the final bar (the final chord's bass is the tonic);
+        # a dominant pedal belongs before the final entry, not after it
+        final_start = max((e["start"] for e in entries if e["section"] == "final"), default=n)
+        pedals = []
+        for q in self.pedals:
+            q = dict(q)
+            q["end"] = min(q["end"], n - bar)
+            if q["degree"] == 7 and q["start"] >= final_start:
+                continue
+            if q["end"] - q["start"] >= bar:
+                pedals.append(q)
         areas = [(a["start"] if i else 0, a["key"]) for i, a in enumerate(self.areas)]
         form = {"meter": list(self.meter), "mode": self.mode, "tonic": tonic, "nv": nv, "n_steps": n,
                 "bar": bar, "beat": beat, "subject_steps": subject_steps,
@@ -556,6 +564,23 @@ def bach_trajectory(lab: dict, areas: list[int], mode: str) -> dict | None:
                 continue
         clean.append(d)
     decisions = clean
+    # the final home area starts before the final entry group: an AREA that
+    # the segmenter put after the last entry moves to before that group
+    home = "i" if minor else "I"
+    last_e = max(i for i, d in enumerate(decisions) if d["op"] == "ENTRY")
+    cur = next((d["key"] for d in reversed(decisions[:last_e]) if d["op"] == "AREA"), None)
+    if cur != home:
+        decisions = [d for i, d in enumerate(decisions) if not (i > last_e and d["op"] == "AREA")]
+        j = last_e
+        while j > 0 and decisions[j]["op"] == "ENTRY" and decisions[j]["kind"] == "stretto":
+            j -= 1
+        k = j - 1
+        while k > 0 and decisions[k]["op"] in ("CADENCE", "PEDAL"):
+            k -= 1
+        if decisions[k]["op"] == "AREA":
+            decisions[k] = {"op": "AREA", "key": home}          # it held nothing: replace it
+        else:
+            decisions.insert(j, {"op": "AREA", "key": home})
     coda = max(1, int(round((n - last_end) / bar)))
     # the last area must be home for the coda: append one before the final entry if not
     decisions.append({"op": "CODA", "bars": coda})
@@ -563,14 +588,19 @@ def bach_trajectory(lab: dict, areas: list[int], mode: str) -> dict | None:
             "subject_steps": S, "s0": s0, "bar": bar, "decisions": decisions}
 
 
-def replay(traj: dict, check: bool = True):
+def replay(traj: dict, check: bool = True, fix_time: bool = True):
     """Run a trajectory through a Timeline: [(state_text, decision_line)] for
     training, dropping decisions the timeline refuses (counted)."""
     tl = Timeline(traj["meter"], traj["mode"], traj["nv"], traj["subject_steps"], traj["s0"])
     out, refused = [], []
     for d in traj["decisions"]:
+        if d["op"] == "EPISODE" and "_end" in d and fix_time:
+            # the episode ends where Bach's does, wherever the timeline is
+            d = {**d, "bars": max(1, int(round((d["_end"] - tl.t) / tl.bar)))}
         d = {k: v for k, v in d.items() if not k.startswith("_")}
         why = tl.legal(d) if check else None
+        if why and why.startswith("too early"):
+            why = None                         # an inference rail; Bach may end with a long coda
         if why:
             # repairs a trajectory's small inconsistencies with the timeline's model
             if d["op"] == "CODA" and "home" in why:

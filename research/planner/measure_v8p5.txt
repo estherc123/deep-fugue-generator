@@ -1,0 +1,6 @@
+40 fugues, 2 forbidden-rule breaks in all (0.05 per fugue; target <= 0.2)
+compositions_v8p5: music chords in the planned key 92.6%; in the 6 bars after the first entry 93.3%
+['data/review/compositions_v8p5'] semitone clash per beat 0.0575 5684
+data/review/compositions_v8p5 1094 0.047
+data/review/compositions_v8p5 free notes out-of-key 0.0076 35257
+compositions_v8p5                          cross%  0.33  unison%  2.45  repeat%  3.89  multi_repeat_steps%  0.46  (n=40)

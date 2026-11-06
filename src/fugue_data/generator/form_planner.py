@@ -419,6 +419,8 @@ def prune_strettos(form: dict, subject) -> dict:
         for octv in (0, -1, 1):
             e["octave"] = octv
             P = entry_pitches(form, subject)
+            if abs(np.mean(P[k]) - CENTRES[form["nv"]][e["voice"]]) > 9:
+                continue                       # out of the voice's register
             others = [j for j in keep if j < k and ents[j]["start"] < e["start"] + S and e["start"] < ents[j]["start"] + S]
             if not any(bad_pair(e, P[k], ents[j], P[j]) for j in others):
                 ok = True

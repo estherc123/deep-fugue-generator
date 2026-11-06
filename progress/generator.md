@@ -480,3 +480,30 @@ note-level metrics hold. Not yet heard by the owner: page sets "composed v8p
 - Pacing knobs if the owner wants more motion: sample the AREA decision with a
   higher temperature, or add Bach's modulation rate to the state text.
 - LENGTH is the caller's (`--bars`); left to the model it overshoots on short subjects.
+
+**7. Planner v2: cleaner trajectories** (`data/models/planner_llm_v2`).
+Extraction drifted from Bach's timing (entry starts off by a median 0.5 bar,
+p90 3.9 bars: episode lengths rounded independently). `replay` now sets each
+episode's length from where the timeline actually is (median drift 0, p90 1.4),
+the final home area moves before the final entry group (CODA now in 118/120
+trajectories, was 82-100), and the 75% rail is not applied to Bach's own
+endings. Retrained the same way (val loss 0.379). Two more rails from its
+first set (v8p4: 9 breaks, one piece with 22 range breaks): `prune_strettos`
+may not move a stretto out of its voice's register, and a dominant pedal after
+the final entry is dropped (pedals end before the final bar: 4 final cadences
+had the bass on V).
+
+| 40 fugues | v8p2 = compositions_v8p5 (planner v2 + v8) | v8p3 (planner v1 + v8) | v7b | Bach |
+|---|---|---|---|---|
+| forbidden breaks / fugue | 0.05 | 0.07 | 0.03 | <= 0.2 |
+| planned area changes / 10 bars | 0.97 | 0.73 | 0.89 | 0.86 |
+| heard key-area changes / 10 bars | 0.89 | 0.79 | 1.10 | 1.07 |
+| heard area = planned | 81.9% | 83.7% | 76.9% | |
+| entries per area / answers / strettos | 3.1 / 1.5 / 0.8 | 3.5 / 1.4 / 0.3 | 1.9 / 2.9 / 0.5 | 2.6 / 1.8 / 1.3 |
+| episodes, share of bars | 22% | 31% | 40% | 38% |
+| semitone clash per beat | 5.8% | 5.3% | 6.3% | 7.0% |
+| neighbour unisons | 2.45% | 2.73% | 2.78% | 1.55% |
+
+v2 paces key areas like Bach and uses stretto more, but writes fewer episode
+bars (22% vs 38%): its episodes are short. On the page as "composed v8p2
+(planner v2, v8 notes)".

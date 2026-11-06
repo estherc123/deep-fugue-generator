@@ -92,8 +92,9 @@ def train(args):
     steps_per_epoch = math.ceil(len(enc_tr) / args.batch)
     total = steps_per_epoch * args.epochs
     sched = lambda s: args.lr * min(1.0, s / 30) * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * s / total)))
-    OUT.mkdir(parents=True, exist_ok=True)
-    log = (OUT / "train.log.jsonl").open("w")
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    log = (out_dir / "train.log.jsonl").open("w")
 
     def batch_tensors(items):
         L = max(len(x[0]) for x in items)
@@ -168,8 +169,8 @@ def train(args):
                 print(json.dumps(rec), flush=True)
                 if v < best:
                     best = v
-                    model.save_pretrained(OUT)
-                    (OUT / "best.json").write_text(json.dumps(rec))
+                    model.save_pretrained(out_dir)
+                    (out_dir / "best.json").write_text(json.dumps(rec))
     print("done; best val loss", best, flush=True)
 
 
@@ -254,11 +255,12 @@ def main(argv=None):
     ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--rank", type=int, default=32)
     ap.add_argument("--eval-every", type=int, default=200)
+    ap.add_argument("--out", default=str(OUT), help="adapter directory (train: written; eval: read)")
     args = ap.parse_args(argv)
     if args.cmd == "train":
         train(args)
     elif args.cmd == "eval":
-        evaluate()
+        evaluate(Path(args.out))
     else:
         from transformers import AutoTokenizer
         tok = AutoTokenizer.from_pretrained(BASE)
