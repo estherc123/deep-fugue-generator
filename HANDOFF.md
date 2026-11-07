@@ -15,7 +15,7 @@ before their exposition entry, (2) the subject returned far too often. Done
   the state text carries a whole-piece "form so far" line and the subject's
   saturation since the exposition; inference rails against entry runs.
 - Voices are hard-silent until their first entry (decision-planner path only).
-- Note model v9 (`generator_v9_dpo.pt`, now compose3's default): a memory
+- Note model v9 (`generator_v9_dpo.pt`; compose3 still defaults to v8_dpo, v9 is worse on clashes/repeats): a memory
   window keeps the opening in context in long pieces.
 - New page sets: "composed v9p (planner v3, v9 notes)" = `compositions_v9p2`,
   "composed v8p3 (planner v3, v8 notes)" = `compositions_v8p6` (isolates v9).

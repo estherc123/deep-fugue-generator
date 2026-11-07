@@ -268,7 +268,7 @@ def save(tl, p, g, policy, name, out_root, cfg, seed, model_path, subject_from, 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--subject-from", required=True)
-    ap.add_argument("--model", default="data/models/generator_v9_dpo.pt")
+    ap.add_argument("--model", default="data/models/generator_v8_dpo.pt")
     ap.add_argument("--planner", default="llm", choices=["llm", "bach"])
     ap.add_argument("--decisions-from", help="with --planner bach: whose decisions to replay")
     ap.add_argument("--adapter", default="data/models/planner_llm_v3")

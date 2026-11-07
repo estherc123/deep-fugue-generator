@@ -597,5 +597,5 @@ same planner v3, so v9's memory window costs local quality for now:
 | crossings | 0.33% | 0.23% |
 
 Until the owner hears them, prefer v8p3 (planner v3 + generator_v8_dpo) as the
-candidate; compose3's default model is v9_dpo, pass
-`--model data/models/generator_v8_dpo.pt` for v8.
+candidate; compose3 defaults to v8_dpo again; pass
+`--model data/models/generator_v9_dpo.pt` for v9.
