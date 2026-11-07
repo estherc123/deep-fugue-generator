@@ -584,3 +584,18 @@ same DPO as v8 (`generator_v9_dpo.pt`).
 Open: some voices state the subject only in the exposition (57% vs Bach 80%);
 strettos are rare (the rails do not block them; the planner rarely asks);
 episodes are still often 1 bar.
+
+Note-level metrics (measure.sh): v9 notes are worse than v8 notes under the
+same planner v3, so v9's memory window costs local quality for now:
+
+| 40 fugues | v9p (v3 + v9) | v8p3 (v3 + v8) |
+|---|---|---|
+| chords in planned key | 91.2% | 92.2% |
+| semitone clash / beat | 6.6% | 4.95% |
+| free notes out of key | 0.69% | 0.68% |
+| unison% / repeat% | 2.72 / 5.27 | 2.64 / 3.43 |
+| crossings | 0.33% | 0.23% |
+
+Until the owner hears them, prefer v8p3 (planner v3 + generator_v8_dpo) as the
+candidate; compose3's default model is v9_dpo, pass
+`--model data/models/generator_v8_dpo.pt` for v8.
