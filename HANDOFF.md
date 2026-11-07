@@ -3,7 +3,26 @@
 Read this first, then `progress/generator.md` (the full history with every
 table), then the code paths below. Branch: `corrupted-bach-pairs`.
 
-## 0. Latest (2026-11-06): key areas and the decision-model planner
+## 0. Latest (2026-11-06, evening): exposition, form memory, note-model memory
+
+Owner: v8p2 much better than v8p, but (1) voices came in with free material
+before their exposition entry, (2) the subject returned far too often. Done
+(details: `progress/generator.md`, "v9p"):
+- `research/fugue_rules.md`: Bach's fugue rules (with sources; section 9 =
+  checkable rules); `tools/metrics/formrules.py` checks them, Bach vs a set.
+- Planner v3 (`data/models/planner_llm_v3`, now compose3's default): the
+  exposition is a timeline phase (no AREA, each voice once, S/A alternating),
+  the state text carries a whole-piece "form so far" line and the subject's
+  saturation since the exposition; inference rails against entry runs.
+- Voices are hard-silent until their first entry (decision-planner path only).
+- Note model v9 (`generator_v9_dpo.pt`, now compose3's default): a memory
+  window keeps the opening in context in long pieces.
+- New page sets: "composed v9p (planner v3, v9 notes)" = `compositions_v9p2`,
+  "composed v8p3 (planner v3, v8 notes)" = `compositions_v8p6` (isolates v9).
+- Metrics: `expo.py` (free notes before entries), `saturation.py`,
+  `formrules.py`, `latewin.py` (late-part ppl).
+
+## 0b. Earlier (2026-11-06): key areas and the decision-model planner
 
 The owner's plan for the form level: a trained decision model (with thinking
 ability) that, given the past key areas, the current key area and the elements
