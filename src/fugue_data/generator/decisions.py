@@ -164,6 +164,28 @@ class Timeline:
         self.decisions = []
         self.done = False
         self.coda = None
+        self.rails = False                   # inference-only rails (not applied to Bach)
+
+    # the exposition: every voice enters once, alternating subject and answer,
+    # in the home key; a voice is silent until its entry
+    @property
+    def entered(self):
+        out = []
+        for e in self.entries:
+            if e["voice"] not in out:
+                out.append(e["voice"])
+        return out
+
+    @property
+    def in_expo(self):
+        return len(self.entered) < self.nv
+
+    @property
+    def codetta_max(self):
+        return max(2, round(self.S / self.bar) + 1)
+
+    def expo_kind(self):
+        return "answer" if len(self.entered) % 2 else "subject"
 
     def next_slot(self, t):
         k = math.ceil((t - self.off) / self.bar)
@@ -189,6 +211,17 @@ class Timeline:
             return "the second decision is the home AREA"
         if len(self.decisions) == 1 and from_roman(d["key"], self.minor) != (0, self.minor):
             return "the piece starts in the home key"
+        if self.in_expo and self.entries:
+            if op == "AREA":
+                return "the exposition stays in the home key until every voice has entered"
+            if op == "ENTRY" and d["voice"] in self.entered:
+                return "in the exposition each voice enters once (that voice has entered)"
+            if op == "ENTRY" and d["kind"] != self.expo_kind():
+                return f"the exposition alternates subject and answer (this entry is the {self.expo_kind()})"
+            if op == "EPISODE" and d["bars"] > self.codetta_max:
+                return f"only a short codetta (at most {self.codetta_max} bars) inside the exposition"
+            if op in ("PEDAL", "CODA"):
+                return "not inside the exposition"
         if op == "AREA":
             if self.area and self.area["key"] == from_roman(d["key"], self.minor):
                 return "already in that area"
@@ -211,6 +244,10 @@ class Timeline:
                     return "a stretto must start inside the previous entry"
                 return None
             start = self.next_slot(self.t)
+            if self.rails and not self.in_expo:
+                why = self.saturation_rail()
+                if why:
+                    return why
             if any(e["voice"] == d["voice"] and e["end"] > start for e in self.entries):
                 return "that voice is still playing an entry"
             if not self.entries and d["kind"] != "subject":
@@ -257,7 +294,8 @@ class Timeline:
                 start = lead["start"] + d["delay_beats"] * self.beat
             else:
                 start = self.next_slot(self.t)
-            e = {"voice": d["voice"], "start": start, "end": start + self.S, "kind": d["kind"],
+            expo = self.in_expo and d["voice"] not in self.entered
+            e = {"voice": d["voice"], "start": start, "end": start + self.S, "kind": d["kind"], "expo": expo,
                  "area_key": self.area["key"], **({"delay_beats": d["delay_beats"], "interval": d["interval"]}
                                                  if d["kind"] == "stretto" else {})}
             self.entries.append(e)
@@ -336,10 +374,91 @@ class Timeline:
             lines.append("Entries per voice: " + ", ".join(f"v{v + 1} {used.get(v, 0)}" for v in range(self.nv))
                          + (f"; last entry in v{last}" if last else "")
                          + f"; strettos so far {sum(e['kind'] == 'stretto' for e in self.entries)}.")
+            lines.extend(self.memory_lines())
         if heard:
             lines.append(heard)
         lines.append("Next decision?")
         return "\n".join(lines)
+
+    def saturation_rail(self) -> str | None:
+        """Bach's middle sections breathe: the subject sounds ~45% of the time
+        after the exposition (median; rarely above 65%), and entries come in
+        groups of one to three, separated by episodes."""
+        ex = [e for e in self.entries if e.get("expo")]
+        x_end = max(e["end"] for e in ex)
+        run = 0
+        for k, x in reversed([it for a in self.areas for it in a["items"]]):
+            if k == "episode":
+                break
+            if k == "entry" and not x.get("expo") and x["kind"] != "stretto":
+                run += 1
+        if run >= 3:
+            return "rail: three entries since the last episode; an episode first"
+        span = self.t - x_end
+        if span >= 4 * self.bar:
+            cov = np.zeros(span, dtype=bool)
+            for e in self.entries:
+                if not e.get("expo"):
+                    cov[max(0, e["start"] - x_end):max(0, e["end"] - x_end)] = True
+            last = max((e["end"] for e in self.entries), default=0)
+            if cov.mean() > 0.6 and self.t - last < self.bar:
+                return f"rail: the subject has sounded {100 * cov.mean():.0f}% of the time since the exposition; an episode first"
+        return None
+
+    def form_so_far(self) -> str:
+        """The whole piece so far in one line: E = exposition entry, S/A/I/X =
+        subject / answer / inverted / stretto, ep<n> = episode of n bars,
+        | = a new key area, cad = cadence."""
+        toks, n_e = [], 0
+        for i, a in enumerate(self.areas):
+            if i:
+                toks.append(f"| {a['name']}:")
+            else:
+                toks.append(f"{a['name']}:")
+            for k, x in a["items"]:
+                if k == "entry":
+                    n_e += 1
+                    toks.append("E" if x.get("expo") else {"subject": "S", "answer": "A", "inverted": "I",
+                                                            "stretto": "X"}[x["kind"]])
+                elif k == "episode":
+                    toks.append(f"ep{(x['end'] - x['start']) // self.bar}")
+                elif k == "cadence":
+                    toks.append(f"cad{x['type']}")
+                elif k == "pedal":
+                    toks.append("ped")
+        return " ".join(toks)
+
+    def memory_lines(self) -> list[str]:
+        """Large-scale memory: the exposition, the form so far, how saturated
+        with the subject the music after the exposition has been."""
+        bar = self.bar
+        b = lambda s: s / bar + 1
+        out = []
+        ent = self.entered
+        if self.in_expo:
+            done = ", ".join(f"v{e['voice'] + 1} {e['kind']}" for e in self.entries if e.get("expo"))
+            todo = ", ".join(f"v{v + 1}" for v in range(self.nv) if v not in ent)
+            out.append(f"Exposition in progress: entered {done or 'none'}; still silent until their entry: {todo}; "
+                       f"the next entry is the {self.expo_kind()}.")
+            return out
+        ex = [e for e in self.entries if e.get("expo")]
+        x_end = max(e["end"] for e in ex)
+        out.append(f"Exposition: bars {b(ex[0]['start']):.1f}-{b(x_end):.1f}, order "
+                   + " ".join(f"v{e['voice'] + 1}" for e in ex) + ".")
+        out.append("Form so far: " + self.form_so_far())
+        span = self.t - x_end
+        if span > 0:
+            cov = np.zeros(span, dtype=bool)
+            mid = [e for e in self.entries if not e.get("expo")]
+            for e in mid:
+                cov[max(0, e["start"] - x_end):max(0, e["end"] - x_end)] = True
+            last = max((e["end"] for e in mid), default=x_end)
+            eps = [e for e in self.episodes if e["start"] >= x_end]
+            out.append(f"Since the exposition ({span / bar:.1f} bars): {len(mid)} entries, the subject sounding in "
+                       f"{100 * cov.mean():.0f}% of the time, episodes {sum(e['end'] - e['start'] for e in eps) / bar:.0f} bars; "
+                       f"the last entry ended {(self.t - last) / bar:.1f} bars ago; "
+                       f"inversions {sum(e['kind'] == 'inverted' for e in self.entries)}.")
+        return out
 
     # ---------------------------------------------------------------- form
     def to_form(self, subject_steps, tonic, rng, stretto_opts=None, extra=None) -> dict:
@@ -351,8 +470,7 @@ class Timeline:
         n_expo = 0
         seen = set()
         for i, e in enumerate(self.entries):
-            in_home_first = self.areas and e["start"] < (self.areas[1]["start"] if len(self.areas) > 1 else 1 << 30)
-            expo = in_home_first and len(seen) < nv and e["kind"] != "stretto" and not self.episodes_before(e, len(seen))
+            expo = bool(e.get("expo")) and e["kind"] != "stretto"
             if expo:
                 seen.add(e["voice"])
                 n_expo += 1
@@ -456,11 +574,30 @@ def bach_trajectory(lab: dict, areas: list[int], mode: str) -> dict | None:
     if len(ents) < 3:
         return None
     nv = len(lab["texture"][0]) if lab["texture"] else max(e["voice"] for e in ents) + 1
+    # the exposition: the first entry of each voice; a label where a voice
+    # repeats before all have entered (a missed entry, or a free entry) is
+    # not used (its exposition would teach the wrong thing)
+    seen = []
+    for e in ents:
+        if len(seen) == nv:
+            break
+        if e["voice"] in seen:
+            return None
+        seen.append(e["voice"])
+    if len(seen) < nv:
+        return None
+    expo_ids = {id(e) for e in ents[:nv]}
+    expo_end = max(e["end"] for e in ents[:nv])
     S = int(np.median([e["end"] - e["start"] for e in ents]))
     s0 = ents[0]["start"]
     rel = lambda k: ((KEYS[k][0] - tonic) % 12, bool(KEYS[k][1]))
     # area boundaries (bars) -> steps; snap a boundary that falls inside an
     # entry to that entry's start (the planner's AREA comes before the entry)
+    # the exposition is in the home key: the answers' dominant colour is a
+    # tonicization, not an area
+    areas = list(areas)
+    for b in range(min(len(areas), -(-expo_end // bar))):
+        areas[b] = areas[0]
     bounds = [(0, rel(areas[0]))]
     for b in range(1, len(areas)):
         if areas[b] != areas[b - 1]:
@@ -480,7 +617,9 @@ def bach_trajectory(lab: dict, areas: list[int], mode: str) -> dict | None:
         kind = "subject"
         area_here = [k for st, k in bounds if st <= e["start"]][-1]
         lvl = (e["transpose"] - area_here[0]) % 12
-        if prev_end is not None and e["start"] < prev_end - beat:
+        if id(e) in expo_ids:
+            kind = "answer" if i % 2 else "subject"
+        elif prev_end is not None and e["start"] < prev_end - beat:
             kind = "stretto"
         elif e.get("transformations") and any("inv" in str(t).lower() for t in e["transformations"]):
             kind = "inverted"
@@ -599,7 +738,7 @@ def replay(traj: dict, check: bool = True, fix_time: bool = True):
             d = {**d, "bars": max(1, int(round((d["_end"] - tl.t) / tl.bar)))}
         d = {k: v for k, v in d.items() if not k.startswith("_")}
         why = tl.legal(d) if check else None
-        if why and why.startswith("too early"):
+        if why and (why.startswith("too early") or why.startswith("rail:")):
             why = None                         # an inference rail; Bach may end with a long coda
         if why:
             # repairs a trajectory's small inconsistencies with the timeline's model

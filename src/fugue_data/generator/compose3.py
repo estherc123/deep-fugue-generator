@@ -114,6 +114,9 @@ def fallback(tl: Timeline) -> dict:
         return {"op": "AREA", "key": home}
     if late and tl.entries and tl.entries[-1]["area_key"] == (0, tl.minor) and tl.area["items"][-1][0] == "entry":
         return {"op": "CODA", "bars": 2}
+    if tl.in_expo:
+        v = next(v for v in range(tl.nv) if v not in tl.entered)
+        return {"op": "ENTRY", "voice": v, "kind": tl.expo_kind()}
     last = tl.area["items"][-1][0] if tl.area["items"] else None
     if last == "entry":
         return {"op": "EPISODE", "bars": 2, "seq": True, "rest": None}
@@ -147,13 +150,15 @@ class ReplayPolicy:
 
 
 def compose_closed(policy, model, subject, meter, mode, tonic, nv, name, seed, out_root, cfg,
-                   dev="cuda", closed=True, model_path="", subject_from=None, max_decisions=200, bars=None):
+                   dev="cuda", closed=True, model_path="", subject_from=None, max_decisions=200, bars=None,
+                   rails=True):
     S = int((subject[-1][0] + subject[-1][1] - subject[0][0]) * STEPS_PER_Q)
     s0 = int(subject[0][0] * STEPS_PER_Q)
     st_opts = stretto_options(subject, meter, tonic, mode)
     rng = np.random.default_rng(seed)
     extra = extras(rng, mode)
     tl = Timeline(meter, mode, nv, S, s0)
+    tl.rails = rails
     policy.seed(seed)
     bar = tl.bar
     grid, t_done = None, 0
@@ -263,14 +268,15 @@ def save(tl, p, g, policy, name, out_root, cfg, seed, model_path, subject_from, 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--subject-from", required=True)
-    ap.add_argument("--model", default="data/models/generator_v8_dpo.pt")
+    ap.add_argument("--model", default="data/models/generator_v9_dpo.pt")
     ap.add_argument("--planner", default="llm", choices=["llm", "bach"])
     ap.add_argument("--decisions-from", help="with --planner bach: whose decisions to replay")
-    ap.add_argument("--adapter", default="data/models/planner_llm_v1")
+    ap.add_argument("--adapter", default="data/models/planner_llm_v3")
     ap.add_argument("--open-loop", action="store_true", help="plan the whole piece before composing")
     ap.add_argument("--samples", type=int, default=2)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--planner-temperature", type=float, default=1.0)
+    ap.add_argument("--no-rails", action="store_true", help="without the saturation rail")
     ap.add_argument("--out", default="data/review/compositions_v8p")
     ap.add_argument("--bars", default="template",
                     help="planned length: a number, 'template' (compose2's plan length for this subject "
@@ -299,7 +305,7 @@ def main(argv=None) -> int:
         out, audit = compose_closed(policy, model, subject, meter, mode, tonic, nv, name,
                                     args.seed * 100 + k, ROOT / args.out, dict(DEFAULTS),
                                     closed=not args.open_loop, model_path=args.model,
-                                    subject_from=args.subject_from, bars=bars)
+                                    subject_from=args.subject_from, bars=bars, rails=not args.no_rails)
         print(out)
         print((out / "plan.txt").read_text())
         print(f"sample {k}: {audit['bars']} bars, forbidden {audit['forbidden'] or 'none'}", flush=True)

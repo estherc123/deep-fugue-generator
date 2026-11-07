@@ -78,8 +78,13 @@ def _music_arrays(p: dict, plan: bool, chords: bool = True, local_key: bool = Tr
 
 
 def build_sequence(p: dict, start_step: int, ctx: int, shift: int, plan: bool,
-                   chords: bool = True, local_key: bool = True):
-    """(tokens, features, loss_mask) of length <= ctx + 1, starting at a step."""
+                   chords: bool = True, local_key: bool = True, mem: float = 0.0):
+    """(tokens, features, loss_mask) of length <= ctx + 1, starting at a step.
+
+    mem > 0: a memory window. When the crop starts later than the first
+    `mem` share of the music room, the opening steps (the exposition) stay in
+    context ahead of the recent window, so the end of a long piece still sees
+    its beginning (their tokens are context only, not scored)."""
     tonic = (p["tonic"] + shift) % 12
     use_plan = plan and p["has_plan"]
     pre = prefix_tokens(p, tonic, use_plan)
@@ -95,21 +100,27 @@ def build_sequence(p: dict, start_step: int, ctx: int, shift: int, plan: bool,
     nv = p["nv"]
     room = ((ctx + 1 - len(pre)) // nv) * nv
     a = start_step * nv
-    m_tok = tok[a:a + room]
+    M = int(mem * room / nv) * nv if mem else 0
+    if M and a > M:
+        sl = np.concatenate([np.arange(M), np.arange(a, min(len(tok), a + room - M))])
+    else:
+        M = 0
+        sl = np.arange(a, min(len(tok), a + room))
+    m_tok = tok[sl]
     seq = np.concatenate([np.array(pre, dtype=np.int64), m_tok])
     feats = {}
     for k in FEATURES:
         pre_f = np.zeros(len(pre), dtype=np.int64)
         if k == "seg":
             pre_f[:] = pre_seg
-        feats[k] = np.concatenate([pre_f, f[k][a:a + room]])
+        feats[k] = np.concatenate([pre_f, f[k][sl]])
     if shift:
         notes = (seq >= NOTE0) & (seq < NOTE0 + N_NOTES)
         seq = np.where(notes, seq + shift, seq)
         feats["pnote"] = np.where(feats["pnote"] >= 2, feats["pnote"] + shift,
                                   feats["pnote"])
     loss = np.zeros(len(seq), dtype=bool)
-    loss[len(pre):] = True
+    loss[len(pre) + M:] = True
     return seq, feats, loss
 
 
@@ -144,7 +155,7 @@ def collate(items, ctx: int, dev):
 
 # --------------------------------------------------------------------------- #
 @torch.no_grad()
-def evaluate(model, pieces, ctx, dev, plan=True, bs=16, free_only=False, chords=True):
+def evaluate(model, pieces, ctx, dev, plan=True, bs=16, free_only=False, chords=True, mem=None):
     """Perplexity over music tokens. free_only scores only notes outside planned
     entries (identical positions with or without the plan), i.e. the
     counterpoint the model has to invent rather than copy from the plan."""
@@ -153,7 +164,8 @@ def evaluate(model, pieces, ctx, dev, plan=True, bs=16, free_only=False, chords=
     for p in pieces:
         step = 0
         while step < p["n_steps"]:
-            seq, feats, loss = build_sequence(p, step, ctx, 0, plan, chords)
+            seq, feats, loss = build_sequence(p, step, ctx, 0, plan, chords,
+                                              mem=getattr(model, "mem", 0.0) if mem is None else mem)
             used_tok = int(loss.sum())
             if free_only:
                 a = step * p["nv"]
@@ -211,6 +223,7 @@ def train(cfg: dict, root: Path | None = None) -> dict:
     ctx = m["ctx"]
     model = FugueGenerator(len(VOCAB), m["d"], m["layers"], m["heads"], ctx,
                            m["dropout"]).to(dev)
+    model.mem = cfg.get("memory", 0.0)
     params = sum(p.numel() for p in model.parameters())
     o = cfg["optim"]
     opt = torch.optim.AdamW(model.parameters(), lr=o["lr"], betas=(0.9, 0.95),
@@ -254,7 +267,8 @@ def train(cfg: dict, root: Path | None = None) -> dict:
             chords = rng.random() >= cfg.get("chord_dropout", 0.0)
             # key_dropout: the local key (tonicization) unknown, the key area kept
             lk = rng.random() >= cfg.get("key_dropout", 0.0)
-            items.append(build_sequence(p, start, ctx, shift, plan, chords, lk))
+            mm = cfg.get("memory", 0.0) if rng.random() < cfg.get("memory_p", 1.0) else 0.0
+            items.append(build_sequence(p, start, ctx, shift, plan, chords, lk, mem=mm))
         x, fx, y = collate(items, ctx, dev)
         for g in opt.param_groups:
             g["lr"] = lr_at(step)

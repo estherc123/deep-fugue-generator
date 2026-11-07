@@ -507,3 +507,80 @@ had the bass on V).
 v2 paces key areas like Bach and uses stretto more, but writes fewer episode
 bars (22% vs 38%): its episodes are short. On the page as "composed v8p2
 (planner v2, v8 notes)".
+
+## v9p: a real exposition, a planner with memory, a note model with memory (2026-11-06, evening)
+
+Owner's verdict on the v8p sets: **v8p2 sounds much better than v8p** (v8p
+"still a bit bad"). Two complaints about v8p2: (1) it does not understand the
+exposition: other voices come in playing free material right after the first
+subject, where Bach keeps every voice silent until it enters with the subject;
+(2) the subject comes back far too often in a short time; the planner needs a
+memory of what large-scale elements already happened.
+
+**Rules.** A research pass wrote `research/fugue_rules.md`: Bach's fugue
+conventions (STRICT / TYPICAL / STYLISTIC, sources inline, section 9 = 32
+checkable rules). `tools/metrics/formrules.py` checks the form rules on
+decision timelines, Bach's trajectories against a set (the share of pieces
+satisfying each). Several "STRICT" textbook rules do not hold in the labelled
+corpus (no voice twice in a row: Bach 49%), so only the exposition rules
+became hard constraints; the rest are measured.
+
+**Diagnosis.** (1) The trajectories taught a wrong exposition: the key-area
+segmenter read the answer's dominant as a new area, so half the Bach
+trajectories had `AREA v` inside the exposition, and the answers were labelled
+"subject" (in that area's key); `to_form` then counted only the entries before
+the first AREA as the exposition, so the voices after it were `active` from bar
+1 and played free notes (6.8 bars per piece on average before their entry).
+(2) After the exposition the subject sounded 67% of the time in v8p2 (Bach
+45%), with runs of up to 14 back-to-back entries.
+
+**Fixes (planner, `decisions.py`).**
+- The exposition is a phase of the timeline: until every voice has entered,
+  AREA, PEDAL and CODA are illegal, each ENTRY must be a voice that has not
+  entered, the kinds alternate subject / answer, and an EPISODE is a codetta
+  (at most max(2, subject bars + 1) bars).
+- Bach's trajectories: the first entry of each voice is the exposition (S A S
+  A by position), key areas inside it fold into home; the 32 labels where a
+  voice repeats before all have entered (missed entries) are dropped (88
+  trajectories remain, 73 train).
+- Memory in the state text: an "Exposition in progress / Exposition: bars,
+  order" line, a one-line **form so far** for the whole piece (`i: E E E S ep1
+  cadPAC | v: A ep2 | ...`), and a line on the music since the exposition (how
+  many entries, the share of time the subject sounded, episode bars, how long
+  ago the last entry ended, inversions so far).
+- Inference rails (not applied to Bach's own trajectories): after the
+  exposition, no fourth non-stretto entry since the last episode, and no entry
+  right after another while the subject has sounded > 60% of the time since
+  the exposition. (`--no-rails` to switch off.)
+- Planner v3 (`data/models/planner_llm_v3`): retrained on these states, val
+  loss 0.372 (v2 0.379).
+
+**Fixes (notes).** On the decision-planner path every voice is hard-silent
+(forced REST, `p["silent"]`) and `active`=rest until its first planned entry;
+in the closed loop a voice whose entry is not planned yet is silent through
+what is being composed (the first set, v9p1, missed this: 5 bars of free notes).
+
+**Note model v9: a memory window** (`config/generator_v9.yaml`). The note
+model's context is 2048 tokens: 27 of the 40 test fugues are longer than it
+(up to 3x), so their final sections could not see the exposition (only the
+subject in the prefix). v9 is v8 trained with 80% of crops laid out as
+[prefix][the opening 25% of the music room][the most recent steps]; sampling
+uses the same layout once the window would slide. Val ppl 1.497 (v8 1.508);
+on the late parts of long held-out pieces (`tools/metrics/latewin.py`) 1.542
+with the memory vs 1.551 for the same model without it (v8 1.559). Then the
+same DPO as v8 (`generator_v9_dpo.pt`).
+
+| 40 fugues | v9p (= compositions_v9p2: planner v3 + v9) | v8p3 (= compositions_v8p6: planner v3 + v8) | v8p2 (compositions_v8p5) | Bach |
+|---|---|---|---|---|
+| forbidden breaks / fugue | 0.10 | 0.075 | 0.05 | <= 0.2 |
+| free bars before a voice's first entry | 0.0 | 0.0 | 6.8 | 0 |
+| exposition S/A alternation (pieces) | 100% | 100% | 8% | 100% |
+| area changes inside the exposition | 0 | 0 | 0.97 | 0 |
+| subject sounding after the exposition | 44% | 44% | 67% | 45% |
+| longest run of back-to-back entries (mean / max) | 1.9 / 3 | 1.9 / 3 | 4.0 / 14 | 2.5 / 16 |
+| <= 2 entries between episodes (pieces) | 85% | | 32% | 75% |
+| every voice states the subject >= 2 times | 57% | | 72% | 80% |
+
+Open: some voices state the subject only in the exposition (57% vs Bach 80%);
+strettos are rare (the rails do not block them; the planner rarely asks);
+episodes are still often 1 bar.

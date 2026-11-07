@@ -48,7 +48,7 @@ def _cut(p, end):
             **{k: p[k][:end] for k in KEYS if k in p}}
 
 
-def load_pairs(ctx: int, pairs_dir: Path | None = None) -> list[dict]:
+def load_pairs(ctx: int, pairs_dir: Path | None = None, mem: float = 0.0) -> list[dict]:
     pieces = {p["piece_id"]: p for p in load_corpus(ROOT, baroque=True, labels=True)}
     out = []
     for f in sorted((pairs_dir or ROOT / "data" / "generated" / "critic_negatives").glob("*.npz")):
@@ -62,6 +62,9 @@ def load_pairs(ctx: int, pairs_dir: Path | None = None) -> list[dict]:
         nv = q["nv"]
         room = (ctx - 200) // nv                       # leave room for the prefix
         start = max(0, n - room)
+        if mem and start > 0:
+            # a memory-window model: the opening is kept, the recent window shrinks
+            start = max(0, n - room + int(mem * room))
         forced = plan_tokens(q) >= 0 if q["has_plan"] else np.zeros(real.shape, dtype=bool)
         resp = np.zeros(real.shape, dtype=bool)
         resp[pr:] = True
@@ -69,14 +72,14 @@ def load_pairs(ctx: int, pairs_dir: Path | None = None) -> list[dict]:
         for g in gens:
             if (g[pr:] == real[pr:]).all():
                 continue
-            out.append({"q": q, "start": start, "chosen": real, "rejected": g,
+            out.append({"q": q, "start": start, "chosen": real, "rejected": g, "mem": mem,
                         "mask": resp, "split": str(z["split"]), "piece": pid})
     return out
 
 
 def _seq(item, grid, ctx):
     q = {**item["q"], "grid": grid}
-    seq, feats, loss = build_sequence(q, item["start"], ctx, 0, True)
+    seq, feats, loss = build_sequence(q, item["start"], ctx, 0, True, mem=item.get("mem", 0.0))
     nv = q["nv"]
     pre = int((~loss).sum())
     m = item["mask"][item["start"]:].reshape(-1)[:len(seq) - pre]
@@ -140,7 +143,7 @@ def main(argv=None) -> int:
         p_.requires_grad_(False)
     policy.train()
     ctx = policy.ctx
-    pairs = load_pairs(ctx, ROOT / args.pairs_dir if args.pairs_dir else None)
+    pairs = load_pairs(ctx, ROOT / args.pairs_dir if args.pairs_dir else None, mem=getattr(policy, "mem", 0.0))
     tr = [p for p in pairs if p["split"] == "train"]
     va = [p for p in pairs if p["split"] == "validation"]
     print(json.dumps({"pairs_train": len(tr), "pairs_val": len(va)}), flush=True)

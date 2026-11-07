@@ -23,6 +23,7 @@ def main():
     ap.add_argument("--temperature", type=float, default=1.0)
     ap.add_argument("--seeds", type=int, default=2)
     ap.add_argument("--adapter", default="data/models/planner_llm_v1")
+    ap.add_argument("--no-rails", action="store_true")
     a = ap.parse_args()
     from .llm_planner import LLMPolicy
     pol = LLMPolicy(Path(a.adapter), temperature=a.temperature)
@@ -36,6 +37,7 @@ def main():
             tp = plan_piece(subject, meter, mode, tonic, nv, seed=seed, piece_id="t")
             bars = tp["n_steps"] // tp["form"]["bar"]
             tl = Timeline(meter, mode, nv, S, s0)
+            tl.rails = not a.no_rails
             pol.seed(seed)
             tl.apply({"op": "LENGTH", "bars": bars})
             while not tl.done and len(tl.decisions) < 200:

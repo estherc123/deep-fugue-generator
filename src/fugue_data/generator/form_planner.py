@@ -666,6 +666,16 @@ def realise_plan(form: dict, subject, rng, piece_id="planned") -> dict:
     first_in = {e["voice"]: e["start"] for e in form["entries"][::-1] if e["section"] == "exposition"}
     for v, st in first_in.items():
         active[:st, v] = 1
+    if form.get("areas") is not None:
+        # the decision planner's exposition: a voice is silent until its entry
+        # (closed loop: a voice whose entry is not planned yet is silent
+        # throughout what is being composed now)
+        silent = np.zeros((n, nv), dtype=bool)
+        for v in range(nv):
+            st = min((e["start"] for e in form["entries"] if e["voice"] == v), default=n)
+            silent[:st, v] = True
+            active[:st, v] = 1
+        p["silent"] = silent
     for sec in form["sections"]:
         if sec["type"] == "episode" and sec.get("rest_voice") is not None:
             # the next entry's voice rests for the episode's last bar(s)

@@ -43,6 +43,7 @@ def load_model(path: Path, dev: str):
     model = FugueGenerator(len(ck["vocab"]), m["d"], m["layers"], m["heads"],
                            m["ctx"], 0.0, ck.get("features")).to(dev)
     model.load_state_dict(ck["state"])
+    model.mem = ck["config"].get("memory", 0.0)
     model.eval()
     return model, ck
 
@@ -96,6 +97,10 @@ def plan_tokens(p: dict) -> np.ndarray:
                     out[s, v] = STOI["HOLD"]
             else:
                 cur = None
+    if p.get("silent") is not None:
+        # voices the plan keeps silent (the exposition: until their entry)
+        sil = p["silent"][:n] & (out < 0)
+        out[sil] = STOI["REST"]
     return out
 
 
@@ -505,6 +510,8 @@ def generate(model, p: dict, prompt_steps: int, n_samples: int, dev: str,
     toks = np.repeat(seq0[None], n_samples, axis=0)
     toks[:, pre_len + prompt_steps * nv:] = STOI["<PAD>"]
     room_steps = (ctx - pre_len) // nv - 1
+    # a model trained with a memory window keeps the opening in context
+    mem_steps = int(getattr(model, "mem", 0.0) * (((ctx + 1 - pre_len) // nv) * nv) / nv)
     hold, rest = STOI["HOLD"], STOI["REST"]
     feats_t = {k: torch.tensor(v, device=dev) for k, v in feats0.items()}
     use_cfg = guidance != 1.0 and plan
@@ -649,9 +656,16 @@ def generate(model, p: dict, prompt_steps: int, n_samples: int, dev: str,
             else:
                 todo = np.ones(n_samples, dtype=bool)
             a = pre_len + start * nv
-            idx = np.concatenate([np.arange(pre_len), np.arange(a, pos)])
+            if mem_steps and start > 0:
+                # memory window: the opening steps, then the recent ones (as trained)
+                a = pre_len + max(mem_steps, s - (room_steps - mem_steps) + 1) * nv
+                idx = np.concatenate([np.arange(pre_len), np.arange(pre_len, pre_len + mem_steps * nv),
+                                      np.arange(a, pos)])
+                fidx = torch.tensor(np.append(idx[1:], pos), device=dev)
+            else:
+                idx = np.concatenate([np.arange(pre_len), np.arange(a, pos)])
+                fidx = torch.tensor(idx + 1, device=dev)
             x = torch.tensor(toks[:, idx], device=dev)
-            fidx = torch.tensor(idx + 1, device=dev)
             fx = {k: t[fidx].unsqueeze(0).expand(n_samples, -1) for k, t in feats_t.items()}
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=dev == "cuda"):
                 logits = model(x, fx)[:, -1].float()
