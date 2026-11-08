@@ -628,3 +628,14 @@ form_planner.py; plans without the flag are identical to v7b, checked):
   swapped; before an entry, with p 0.5, a head-only false entry late in the
   last bar in a voice other than the entering one.
 Set: `compositions_v7m` (v7 notes, v7 planner, --motives).
+
+| 40 fugues | v7m (--motives) | v7b | Bach |
+|---|---|---|---|
+| forbidden breaks / fugue (review audit) | 0.07 | 0.03 | <= 0.2 |
+| chords in planned key | 92.2% | | 84.6% |
+| semitone clash / beat | 7.5% | 6.3% | 7.0% |
+| free notes out of key | 0.32% | | 5.9% |
+| unison% / repeat% / cross% | 2.64 / 3.90 / 0.43 | 2.78 / - / - | 1.55 |
+
+The written-in fragments add some clashes (now at Bach's rate). Waiting on the
+owner's ear: "composed v7m (v7 + subject-worked episodes)" vs "composed v7 (preferred)".
