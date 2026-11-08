@@ -3,7 +3,16 @@
 Read this first, then `progress/generator.md` (the full history with every
 table), then the code paths below. Branch: `corrupted-bach-pairs`.
 
-## 0. Latest (2026-11-06, evening): exposition, form memory, note-model memory
+## 0. Latest (2026-11-07): episodes worked from the subject (v7 path)
+
+Owner: the planner-v3 sets have bad form and do not beat v7. Back on v7's rule
+planner (key plan already Bach-like: WTC median 4 key changes), episodes now
+work the subject: `compose2 --motives` (`episode_motives` in form_planner.py;
+without the flag plans are identical to v7b). Set `compositions_v7m`, on the page
+as "composed v7m (v7 + subject-worked episodes)". Details: progress/generator.md
+"v7m". `tools/metrics/compose_set.sh OUT [compose2 args]` now passes extra args.
+
+## 0a. 2026-11-06, evening: exposition, form memory, note-model memory
 
 Owner: v8p2 much better than v8p, but (1) voices came in with free material
 before their exposition entry, (2) the subject returned far too often. Done
