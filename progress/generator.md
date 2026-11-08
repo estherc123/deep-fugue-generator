@@ -599,3 +599,32 @@ same planner v3, so v9's memory window costs local quality for now:
 Until the owner hears them, prefer v8p3 (planner v3 + generator_v8_dpo) as the
 candidate; compose3 defaults to v8_dpo again; pass
 `--model data/models/generator_v9_dpo.pt` for v9.
+
+## v7m: episodes worked from the subject (2026-11-07)
+
+Owner on v8p3 (planner v3): "very bad form", and still not better than v7.
+The example (WTC I/3 subject, s2): after the exposition the planner chained
+five key areas of episodes with no entry at all (23 bars of free counterpoint).
+Its imitation data teaches that: half the trajectories are organ fugues and Art
+of Fugue pieces whose second subjects are unlabelled, so long stretches look
+subject-free (longest gap: WTC mean 3.2 subject lengths, the rest 5.6, max 24).
+Bach's WTC fugues change key area a median 4 times (p25 3, p75 6, about 3.6
+distinct keys); v7's rule planner (2-4 groups + the return) is already there.
+
+The owner's point: even where Bach has no full entry, the episodes are made of
+the subject, varied and interwoven (research/bach_fugue_techniques.md 2.5-2.7,
+C9-C12). Built on the v7 path (`compose2 --motives`, `episode_motives` in
+form_planner.py; plans without the flag are identical to v7b, checked):
+- fragments: the subject's head, tail and inverted head (1-2 beats; written in
+  as fixed notes), and the countersubject's head (what the model wrote against
+  the exposition's answer, restated as a soft copy);
+- every episode of 2+ bars: a leader states the fragment in each bar but the
+  last (the approach to the next entry), on the planned chord's root (so it
+  rides the sequence), and a second voice imitates it half a bar later;
+  episodes of 3+ bars always get a sequence type (descending fifths 0.5,
+  rising 5-6 0.25, falling 6-3 steps 0.25);
+- variety: episodes cycle through the fragments and rotate the voice pair;
+  with p 0.3 an episode repeats the previous one's fragment with the voices
+  swapped; before an entry, with p 0.5, a head-only false entry late in the
+  last bar in a voice other than the entering one.
+Set: `compositions_v7m` (v7 notes, v7 planner, --motives).

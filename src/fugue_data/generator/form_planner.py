@@ -340,6 +340,168 @@ def plan_form(subject, meter, mode, tonic, nv, rng, groups=None) -> dict:
             "dim7_into_final": dim7_into_final}
 
 
+
+# --------------------------------------------------------------------------- #
+# Episodes worked from the subject (research/bach_fugue_techniques.md 2.5, C9)
+# --------------------------------------------------------------------------- #
+def subject_fragments(subject, home, mode, beat_steps):
+    """Head, tail and inverted head of the subject: [(name, [(onset_steps, dur_steps, midi)])],
+    each 1-2 beats long (Bach's episodes work the head or tail in imitation)."""
+    q = lambda x: int(Fraction(x) * STEPS_PER_Q)
+    o0 = subject[0][0]
+    notes = [(q(o - o0), q(d), m) for o, d, m in subject]
+
+    def take(seq):
+        out = []
+        for n_ in seq:
+            out.append(n_)
+            span = out[-1][0] + out[-1][1] - out[0][0]
+            if (span >= beat_steps and len(out) >= 3) or span >= 2 * beat_steps:
+                break
+        return out
+
+    head = take(notes)
+    tail = take(notes[::-1])[::-1]
+    t0 = tail[0][0]
+    tail = [(o - t0, d, m) for o, d, m in tail]
+    sc = _scale(mode)
+    degs = [_to_degree(m, home, sc) for _, _, m in head]
+    inv = [(o, d, _from_degree(2 * degs[0][0] - D, 0, home, sc)) for (o, d, _), (D, _a) in zip(head, degs)]
+    frags = [("head", head), ("tail", tail), ("head inverted", inv)]
+    # a fragment longer than 2 beats or of one note is no motive
+    return [(nm, fr) for nm, fr in frags if len(fr) >= 2 and fr[-1][0] + fr[-1][1] <= 2 * beat_steps + 2]
+
+
+def _shift_degrees(pitches, from_key, to_key, minor_from, minor_to, st):
+    """Move a line degree-for-degree from one key to another, plus st scale steps."""
+    sf, stt = (MINOR if minor_from else MAJOR), (MINOR if minor_to else MAJOR)
+    out = []
+    for m in pitches:
+        D, a = _to_degree(m, from_key, sf)
+        out.append(_from_degree(D + st, a if st % 7 == 0 else 0, to_key, stt))
+    return out
+
+
+def episode_motives(p, form, subject, key_rel, seq_list, rng):
+    """Work the episodes from the subject (research/bach_fugue_techniques.md
+    2.5-2.7, C9-C12). Per episode the planner picks:
+      - a fragment: the subject's head, tail or inverted head (written in), or
+        the countersubject's head (restated from what the model wrote against
+        the exposition's answer, as a soft copy);
+      - a voice pair: a leader states it in every bar but the last, over the
+        planned chord (so it rides the episode's sequence), and a second voice
+        imitates it half a bar later;
+    successive episodes cycle through the fragments; sometimes an episode
+    repeats the previous one's fragment with the voices swapped (invertible
+    counterpoint); before an entry, a head-only false entry may come in a
+    voice other than the entering one, late in the last bar.
+    Returns the countersubject copies to add (the copies list is built later)."""
+    from .encode import MIDI_LO, NOTE0, STOI
+    mode, tonic, nv, n = form["mode"], form["tonic"], form["nv"], form["n_steps"]
+    bar, beat = form["bar"], form["beat"]
+    centres = CENTRES[nv]
+    frags = subject_fragments(subject, tonic, mode, beat)
+    ents = form["entries"]
+    cs_ok = bool(form.get("countersubject")) and len(ents) >= 2 and ents[1]["kind"] == "answer"
+    if cs_ok:
+        frags = frags + [("countersubject head", None)]
+    if not frags or nv < 2:
+        return []
+    head = next((fr for nm, fr in frags if nm == "head"), None)
+    cs_copies = []
+    prev = None
+    k_frag = int(rng.integers(len(frags)))
+
+    def fits(v, t, dur):
+        return (t + dur <= n and not (p["pnote"][t:t + dur, v] > 0).any()
+                and (p["active"][t:t + dur, v] == 2).all()
+                and not any(c["voice"] == v and c["start"] < t + dur and t < c["start"] + c["length"]
+                            for c in cs_copies))
+
+    def write(v, t, frag, st, kpc, kmin, src_mode_minor):
+        pitches = _shift_degrees([m for _, _, m in frag], tonic, kpc, src_mode_minor, kmin, st)
+        pitches = _place(pitches, centres[v])
+        if min(pitches) < MIDI_LO or max(pitches) >= MIDI_LO + 88:
+            return False
+        for (o, d, _), m in zip(frag, pitches):
+            s0 = t + o
+            if s0 >= n:
+                break
+            p["pnote"][s0, v] = 2 + m - MIDI_LO
+            p["pnote"][s0 + 1:min(n, s0 + d), v] = 1
+            p["grid"][s0, v] = NOTE0 + m - MIDI_LO
+            p["grid"][s0 + 1:min(n, s0 + d), v] = STOI["HOLD"]
+        return True
+
+    def chord_step(t):
+        """(scale step of the chord root in the local key, key pc, minor) or None."""
+        code = int(p["chord"][t])
+        if code < 2:
+            return None
+        root = (tonic + (code - 2) % 12) % 12
+        kd, kmin = key_rel[t]
+        kpc = (tonic + kd) % 12
+        sc = MINOR if kmin else MAJOR
+        rel = (root - kpc) % 12
+        return (sc.index(rel), kpc, kmin, root) if rel in sc else None
+
+    for sec in [x for x in form["sections"] if x["type"] == "episode"]:
+        a, b = sec["start"], sec["end"]
+        n_units = (b - a) // bar - 1                     # the last bar is the approach
+        act = [v for v in range(nv) if v != sec.get("rest_voice")]
+        if n_units >= 1 and len(act) >= 2:
+            if prev is not None and rng.random() < 0.3 and all(v in act for v in prev[1]):
+                name, frag = prev[0]                         # the same material, voices swapped
+                lead, foll = prev[1][::-1]
+                swapped = True
+            else:
+                name, frag = frags[k_frag % len(frags)]
+                k_frag += 1
+                pairs = [(x, y) for x in act for y in act if x != y]
+                fresh = [pr for pr in pairs if prev is None or set(pr) != set(prev[1])] or pairs
+                lead, foll = fresh[int(rng.integers(len(fresh)))]
+                swapped = False
+            dur = (frag[-1][0] + frag[-1][1]) if frag else min(bar // 2, 2 * beat)
+            imitate = dur <= bar // 2
+            wrote = 0
+            for j in range(min(4, n_units)):
+                for v, t in ((lead, a + j * bar), (foll, a + j * bar + bar // 2)):
+                    if (v == foll and not imitate) or t + dur > b - bar // 2 or not fits(v, t, dur):
+                        continue
+                    cst = chord_step(t)
+                    if cst is None:
+                        continue
+                    st, kpc, kmin, root = cst
+                    if frag is None:
+                        # the countersubject's head: sounded against the answer (in the
+                        # dominant), restated over this chord as a soft copy
+                        src_v, src_t = ents[0]["voice"], ents[1]["start"]
+                        shift = (root - (tonic + 7)) % 12
+                        shift += 12 * round((centres[v] - (centres[src_v] + shift)) / 12)
+                        cs_copies.append({"voice": int(v), "start": int(t), "length": int(dur),
+                                          "src_voice": int(src_v), "src_start": int(src_t), "shift": int(shift)})
+                        wrote += 1
+                    elif write(v, t, frag, st, kpc, kmin, mode == "minor"):
+                        wrote += 1
+            if wrote:
+                sec["motive"] = name + (" (voices swapped)" if swapped else "")
+                sec["motive_voices"] = [lead, foll] if imitate else [lead]
+                seq_list[:] = [q for q in seq_list if not (a <= q["start"] < b)]
+                prev = ((name, frag), (lead, foll))
+        # a false entry: the head alone, late in the last bar, in another voice
+        nxt = next((e for e in ents if e["start"] >= b and e["start"] - b < bar), None)
+        if head and nxt is not None and b - a >= 2 * bar and rng.random() < 0.5:
+            hd = head[-1][0] + head[-1][1]
+            t = b - bar // 2 - hd
+            t -= t % beat
+            cands = [v for v in range(nv) if v != nxt["voice"] and fits(v, t, hd)]
+            if t >= a + bar and cands:
+                v = cands[int(rng.integers(len(cands)))]
+                kd, kmin = nxt["key"]
+                if write(v, t, head, 0, (tonic + kd) % 12, kmin, mode == "minor"):
+                    sec["false_entry"] = v
+    return cs_copies
+
 # --------------------------------------------------------------------------- #
 # Realisation into a piece dict
 # --------------------------------------------------------------------------- #
@@ -719,6 +881,12 @@ def realise_plan(form: dict, subject, rng, piece_id="planned") -> dict:
         p["pnote"][q["start"] + 1:q["end"], v] = 1
         p["grid"][q["start"], v] = NOTE0 + m - MIDI_LO
         p["grid"][q["start"] + 1:q["end"], v] = STOI["HOLD"]
+    if form.get("episode_motives"):
+        # its own generator, so plans without motives stay identical
+        ep_copies = episode_motives(p, form, subject, key_rel, seq_list,
+                                    np.random.default_rng(1000003 * form["n_steps"] + 7 * tonic + nv))
+    else:
+        ep_copies = []
     seq = np.ones((n, nv), dtype=np.int16)
     for q in seq_list:
         beats = min(4, max(1, q["unit"] // beat))
@@ -757,7 +925,7 @@ def realise_plan(form: dict, subject, rng, piece_id="planned") -> dict:
             shift += 12 * round((centres[target] - (centres[src_voice] + shift)) / 12)
             copies.append({"voice": int(target), "start": int(e["start"]), "length": int(S),
                            "src_voice": int(src_voice), "src_start": int(a1["start"]), "shift": int(shift)})
-    p["copies"] = copies
+    p["copies"] = copies + ep_copies
     # ---- climax: the soprano's register ceiling over the piece --------------- #
     # research §3 F23: highest soprano note at 0.80-0.92; before it the ceiling
     # rises gradually, after it the line relaxes.
@@ -811,11 +979,19 @@ def realise_plan(form: dict, subject, rng, piece_id="planned") -> dict:
     return p
 
 
-def plan_piece(subject, meter, mode, tonic, nv, seed=0, piece_id="planned", groups=None):
+def plan_piece(subject, meter, mode, tonic, nv, seed=0, piece_id="planned", groups=None,
+               motives=False):
     """groups: number of middle-section entry groups (default 2-4; 6-8 gives a
-    fugue at the scale of BWV 543)."""
+    fugue at the scale of BWV 543). motives: episodes worked from subject
+    fragments (episode_motives)."""
     rng = np.random.default_rng(seed)
     form = plan_form(subject, meter, mode, tonic, nv, rng, groups)
+    form["episode_motives"] = motives
+    if motives:
+        r2 = np.random.default_rng(seed + 977)
+        for sec in form["sections"]:
+            if sec["type"] == "episode" and sec["end"] - sec["start"] >= 3 * form["bar"] and not sec.get("sequence"):
+                sec["sequence"] = _choose(r2, [("fifths", 0.5), ("rising56", 0.25), ("falling63", 0.25)])
     return realise_plan(form, subject, rng, piece_id)
 
 
@@ -829,6 +1005,10 @@ def describe(form) -> str:
             line += f" in {roman(sec['key'])}"
         if sec["type"] == "episode":
             line += f" -> {roman(sec['to_key'])}" + (f", sequence {sec['sequence']}" if sec.get("sequence") else "")
+            if sec.get("motive"):
+                line += f", {sec['motive']} in v" + "/v".join(str(v + 1) for v in sec["motive_voices"])
+            if sec.get("false_entry") is not None:
+                line += f", false entry in v{sec['false_entry'] + 1}"
             if sec.get("rest_voice") is not None:
                 line += f", voice {sec['rest_voice'] + 1} rests before its entry"
         ents = [e for e in form["entries"] if sec["start"] <= e["start"] < sec["end"]]
