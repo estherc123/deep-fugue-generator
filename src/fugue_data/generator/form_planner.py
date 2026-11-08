@@ -170,7 +170,12 @@ def _choose(rng, opts):
     return keys[int(rng.choice(len(keys), p=ps / ps.sum()))]
 
 
-def plan_form(subject, meter, mode, tonic, nv, rng, groups=None) -> dict:
+def plan_form(subject, meter, mode, tonic, nv, rng, groups=None, paced=False) -> dict:
+    """paced: Bach's pacing (tools/metrics/pace.py on the WTC): a codetta of
+    1-3 bars before the third entry in about 60% of expositions (the answer
+    itself follows the subject at once), fewer key areas with longer episodes
+    (Bach: a key change every ~14 bars, v7 every ~9), and a sequence in most
+    episodes of 3+ bars."""
     bar = int(Fraction(4 * meter[0], meter[1]) * STEPS_PER_Q)
     beat = int(_beat_q(meter) * STEPS_PER_Q)
     s_on = subject[0][0]
@@ -194,7 +199,19 @@ def plan_form(subject, meter, mode, tonic, nv, rng, groups=None) -> dict:
         order = next((o for o in orders if o[-1] in (0, nv - 1)), order)
     t = s0
     for k, v in enumerate(order):
-        if k == 2 and rng.random() < 0.25:
+        if paced:
+            cod = 0
+            if k == 2 and rng.random() < 0.65:
+                cod = int(rng.choice([1, 2, 2, 3]))
+            elif k == 3 and rng.random() < 0.3:
+                cod = int(rng.choice([1, 2]))
+            if cod:
+                # the voices in so far develop the material before the next one enters
+                t2 = next_slot(t, cod)
+                sections.append({"type": "episode", "start": t, "end": t2, "to_key": (0, mode == "minor"),
+                                 "rest_voice": None, "codetta": True})
+                t = t2
+        elif k == 2 and rng.random() < 0.25:
             t = next_slot(t, 1)                  # codetta before the third entry
         kind = "subject" if k % 2 == 0 else "answer"
         entries.append({"voice": v, "start": t, "kind": kind, "key": (0, mode == "minor"),
@@ -205,7 +222,7 @@ def plan_form(subject, meter, mode, tonic, nv, rng, groups=None) -> dict:
 
     # ---- 2. middle-section keys and groups ------------------------------- #
     if groups is None:
-        groups = int(rng.choice([2, 3, 3, 4]))
+        groups = int(rng.choice([2, 2, 3] if paced else [2, 3, 3, 4]))
     if mode == "minor":
         first = _choose(rng, [((3, False), 0.6), ((7, True), 0.2), ((5, True), 0.1), ((8, False), 0.1)])
         pool = [(3, False), (7, True), (5, True), (8, False), (10, False)]
@@ -241,7 +258,10 @@ def plan_form(subject, meter, mode, tonic, nv, rng, groups=None) -> dict:
     last_voice = order[-1]
     for g, key in enumerate(keys):
         # episode before the group
-        ep_bars = int(rng.choice([2, 3, 3, 4, 4, 5, 6])) if (g > 0 or rng.random() < 0.6) else 0
+        if paced:
+            ep_bars = int(rng.choice([3, 4, 4, 5, 5, 6])) if (g > 0 or rng.random() < 0.85) else 0
+        else:
+            ep_bars = int(rng.choice([2, 3, 3, 4, 4, 5, 6])) if (g > 0 or rng.random() < 0.6) else 0
         start = next_slot(t, ep_bars)
         # the group's voices
         cand = [v for v in range(nv) if v != last_voice]
@@ -277,10 +297,15 @@ def plan_form(subject, meter, mode, tonic, nv, rng, groups=None) -> dict:
             grp.append({"voice": v2, "start": start + delay, "kind": "stretto", "key": key,
                         "interval": iv, "section": f"group{g}", "leader": len(entries)})
             end = start + delay + S
-        elif rng.random() < 0.4:
+        elif rng.random() < (0.7 if paced else 0.4):
             v2c = [v for v in range(nv) if v != v1]
             v2 = v2c[int(rng.integers(len(v2c)))]
             s2 = next_slot(start + S)
+            if paced and rng.random() < 0.5:
+                # stay in the key: a short episode between the two entries
+                s2 = next_slot(start + S, int(rng.choice([2, 3])))
+                sections.append({"type": "episode", "start": start + S, "end": s2, "to_key": key,
+                                 "rest_voice": v2 if rng.random() < 0.7 else None, "in_key": True})
             grp.append({"voice": v2, "start": s2, "kind": "answer", "key": key, "section": f"group{g}"})
             end = s2 + S
         else:
@@ -295,7 +320,7 @@ def plan_form(subject, meter, mode, tonic, nv, rng, groups=None) -> dict:
     fin_voice = _choose(rng, [(nv - 1, 0.45), (0, 0.45)] + [(v, 0.1 / max(1, nv - 2)) for v in range(1, nv - 1)])
     if fin_voice == last_voice:
         fin_voice = 0 if last_voice == nv - 1 else nv - 1
-    ep_bars = int(rng.choice([2, 3, 4]))
+    ep_bars = int(rng.choice([3, 4, 4, 5] if paced else [2, 3, 4]))
     dom_pedal = rng.random() < 0.3 and fin_voice != nv - 1
     start = next_slot(t, ep_bars)
     sections.append({"type": "episode", "start": t, "end": start, "to_key": (0, mode == "minor"),
@@ -327,6 +352,17 @@ def plan_form(subject, meter, mode, tonic, nv, rng, groups=None) -> dict:
 
     # sequences in episodes
     for sec in sections:
+        if paced:
+            # Bach: melodic sequences in ~14% of the bars after the exposition
+            # (vs 4% in v7); units of 1-2 beats or a bar, three statements
+            nb = (sec["end"] - sec["start"]) // bar
+            if sec["type"] != "episode" or nb < 3 or rng.random() >= 0.85:
+                continue
+            if nb - 1 >= 3:
+                sec["sequence"] = _choose(rng, [("fifths", 0.45), ("rising56", 0.25), ("falling63", 0.3)])
+            else:
+                sec["sequence"] = _choose(rng, [("falling63", 0.6), ("fifths", 0.4)])
+            continue
         if sec["type"] != "episode" or sec["end"] - sec["start"] < 2 * bar or rng.random() >= 0.6:
             continue
         kind = _choose(rng, [("fifths", 0.5), ("rising56", 0.25), ("falling63", 0.25)])
@@ -335,7 +371,7 @@ def plan_form(subject, meter, mode, tonic, nv, rng, groups=None) -> dict:
             "bar": bar, "beat": beat, "subject_steps": S, "order": list(order), "entries": entries,
             "sections": sections, "cadences": cadences, "pedals": pedals, "keys": keys,
             "stretto_options": st_opts[:8], "picardy": picardy, "neapolitan": neapolitan,
-            "counter_exposition": counter,
+            "counter_exposition": counter, "paced": paced,
             "countersubject": countersubject,
             "dim7_into_final": dim7_into_final}
 
@@ -445,11 +481,66 @@ def episode_motives(p, form, subject, key_rel, seq_list, rng):
         rel = (root - kpc) % 12
         return (sc.index(rel), kpc, kmin, root) if rel in sc else None
 
-    for sec in [x for x in form["sections"] if x["type"] == "episode"]:
+    first_in = {}
+    for e in ents:
+        first_in[e["voice"]] = min(first_in.get(e["voice"], n), e["start"])
+    for sec in sorted([x for x in form["sections"] if x["type"] == "episode"], key=lambda x: x["start"]):
         a, b = sec["start"], sec["end"]
         n_units = (b - a) // bar - 1                     # the last bar is the approach
-        act = [v for v in range(nv) if v != sec.get("rest_voice")]
-        if n_units >= 1 and len(act) >= 2:
+        # only voices that have entered (a codetta inside the exposition)
+        act = [v for v in range(nv) if v != sec.get("rest_voice") and first_in.get(v, n) < a]
+        kind = sec.get("sequence") if form.get("paced") else None
+        if kind:
+            # a real sequence: the unit (all active voices; the motive written in
+            # for the leader, imitated by a second voice) is restated
+            # literally, moved along the scale with the planned chord chain
+            U, deg = {"fifths": (bar, -1), "rising56": (bar, 1)}.get(kind, (2 * beat, -2))
+            k = min(4, (b - bar - a) // U)
+            if k >= 2 and act:
+                if prev is not None and rng.random() < 0.3 and all(v in act for v in prev[1]):
+                    name, frag = prev[0]
+                    lead, foll = prev[1][::-1]
+                    swapped = True
+                else:
+                    name, frag = frags[k_frag % len(frags)]
+                    k_frag += 1
+                    pairs = [(x, y) for x in act for y in act if x != y] or [(act[0], act[0])]
+                    fresh = [pr for pr in pairs if prev is None or set(pr) != set(prev[1])] or pairs
+                    lead, foll = fresh[int(rng.integers(len(fresh)))]
+                    swapped = False
+                dur = (frag[-1][0] + frag[-1][1]) if frag else min(U // 2, 2 * beat)
+                imitate = lead != foll and dur <= U // 2
+                for v, t in ((lead, a), (foll, a + U // 2)):
+                    if (v == foll and not imitate) or not fits(v, t, dur):
+                        continue
+                    cst = chord_step(t)
+                    if cst is None:
+                        continue
+                    st, kpc, kmin, root = cst
+                    if frag is None:
+                        src_v, src_t = ents[0]["voice"], ents[1]["start"]
+                        shift = (root - (tonic + 7)) % 12
+                        shift += 12 * round((centres[v] - (centres[src_v] + shift)) / 12)
+                        cs_copies.append({"voice": int(v), "start": int(t), "length": int(dur),
+                                          "src_voice": int(src_v), "src_start": int(src_t), "shift": int(shift)})
+                    else:
+                        write(v, t, frag, st, kpc, kmin, mode == "minor")
+                n_seq = 0
+                for v in act:
+                    L = (k - 1) * U
+                    if fits(v, a + U, L):
+                        cs_copies.append({"voice": int(v), "start": int(a + U), "length": int(L),
+                                          "src_voice": int(v), "src_start": int(a), "shift": 2 * deg,
+                                          "hard": True, "deg": deg})
+                        n_seq += 1
+                sec["motive"] = name + (" (voices swapped)" if swapped else "")
+                sec["motive_voices"] = [lead, foll] if imitate else [lead]
+                sec["statements"] = int(k)
+                sec["unit_beats"] = U / beat
+                sec["sequenced_voices"] = n_seq
+                seq_list[:] = [q for q in seq_list if not (a <= q["start"] < b)]
+                prev = ((name, frag), (lead, foll))
+        elif n_units >= 1 and len(act) >= 2:
             if prev is not None and rng.random() < 0.3 and all(v in act for v in prev[1]):
                 name, frag = prev[0]                         # the same material, voices swapped
                 lead, foll = prev[1][::-1]
@@ -980,14 +1071,14 @@ def realise_plan(form: dict, subject, rng, piece_id="planned") -> dict:
 
 
 def plan_piece(subject, meter, mode, tonic, nv, seed=0, piece_id="planned", groups=None,
-               motives=False):
+               motives=False, paced=False):
     """groups: number of middle-section entry groups (default 2-4; 6-8 gives a
     fugue at the scale of BWV 543). motives: episodes worked from subject
     fragments (episode_motives)."""
     rng = np.random.default_rng(seed)
-    form = plan_form(subject, meter, mode, tonic, nv, rng, groups)
+    form = plan_form(subject, meter, mode, tonic, nv, rng, groups, paced=paced)
     form["episode_motives"] = motives
-    if motives:
+    if motives and not paced:
         r2 = np.random.default_rng(seed + 977)
         for sec in form["sections"]:
             if sec["type"] == "episode" and sec["end"] - sec["start"] >= 3 * form["bar"] and not sec.get("sequence"):
@@ -1005,6 +1096,10 @@ def describe(form) -> str:
             line += f" in {roman(sec['key'])}"
         if sec["type"] == "episode":
             line += f" -> {roman(sec['to_key'])}" + (f", sequence {sec['sequence']}" if sec.get("sequence") else "")
+            if sec.get("codetta"):
+                line += " (codetta)"
+            if sec.get("statements"):
+                line += f" x{sec['statements']} of {sec['unit_beats']:g} beats in {sec['sequenced_voices']} voices"
             if sec.get("motive"):
                 line += f", {sec['motive']} in v" + "/v".join(str(v + 1) for v in sec["motive_voices"])
             if sec.get("false_entry") is not None:

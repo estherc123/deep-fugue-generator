@@ -122,6 +122,10 @@ class ParallelMask:
         # strict: consecutive fifths/octaves in any motion and at any metric
         # position (bach_rules par5/par8), not only similar motion on the beat
         self.strict = False
+        # hidden fifths: two voices both moving in the same direction into a
+        # fifth (or twelfth) from another interval, any pair (Bach ~15 per 100
+        # bars in four voices, v7m 53: the owner hears them as near-parallels)
+        self.hidden5 = False
         # dissonance on a beat obliges the voice's next note to move by step
         # (1: either way, 2: down, the note having been held into the beat)
         self.oblig = np.zeros((n_samples, nv), dtype=np.int8)
@@ -193,6 +197,13 @@ class ParallelMask:
             c = self.cands
             same_dir = (np.sign(c - pv) == np.sign(nw - pw)) if not self.strict else True
             out |= (np.abs(c - nw) % 12 == ic) & (c != pv) & same_dir
+        if self.hidden5:
+            c = self.cands
+            for w in range(self.pitch.shape[1]):
+                pw, nw = self.pitch[i, w], self.new[i, w]
+                if w == v or pw < 0 or nw < 0 or nw == pw or abs(pv - pw) % 12 in (0, 7):
+                    continue
+                out |= (np.sign(c - pv) == np.sign(nw - pw)) & (np.abs(c - nw) % 12 == 7) & (c != pv)
         return out
 
 
@@ -350,6 +361,23 @@ def _in_scale(m: int, T: int, p: dict, s: int) -> int:
     return m + d if (m + d) % 12 in scale else m - d
 
 
+def _diatonic(m: int, deg: int, p: dict, s: int) -> int:
+    """m moved deg steps along the planned key's scale at step s (a note
+    outside the scale keeps its chromatic offset from the scale note below)."""
+    k = int(p["key"][min(s, len(p["key"]) - 1)])
+    if k <= 0 or not deg:
+        return m
+    d, minor = (k - 1) // 2, (k - 1) % 2
+    t = (p["tonic"] + d) % 12
+    sc = [0, 2, 3, 5, 7, 8, 10] if minor else [0, 2, 4, 5, 7, 9, 11]   # natural minor
+    rel = (m - t) % 12
+    i = max(j for j in range(7) if sc[j] <= rel)
+    chrom = rel - sc[i]
+    base = m - rel
+    i2 = i + deg
+    return base + 12 * (i2 // 7) + sc[i2 % 7] + chrom
+
+
 def key_bias_table(p: dict) -> np.ndarray:
     """(n_steps, 88): log Krumhansl-Kessler weight of each note in the planned key."""
     from ..corruption.windows import _KK_MAJOR, _KK_MINOR
@@ -427,7 +455,7 @@ def generate(model, p: dict, prompt_steps: int, n_samples: int, dev: str,
              no_crossing: bool = False, repeat_penalty: float = 0.0,
              chord_bias: float = 0.0, melodic_rules: bool = False,
              bar_select: int = 0, select_lambda: float = 0.5,
-             copies: list | None = None, copy_bias: float = 0.0,
+             copies: list | None = None, copy_bias: float = 0.0, no_hidden_fifths: bool = False,
              density_target: float | None = None, density_weight: float = 0.5,
              climax: dict | None = None, final_chord: dict | None = None,
              scale_penalty: float = 0.0, beat_chord_bias: float = 0.0,
@@ -539,16 +567,21 @@ def generate(model, p: dict, prompt_steps: int, n_samples: int, dev: str,
         for q in (sequences if sequences is not None
                   else find_sequences(p["grid"], beat_steps_of(p))):
             for t in range(q["start"] + q["unit"], q["start"] + q["statements"] * q["unit"]):
-                seq_at[(t, q["voice"])] = (q["unit"], q["step"], q["voice"], q["start"] + q["unit"])
+                seq_at[(t, q["voice"])] = (q["unit"], q["step"], q["voice"], q["start"] + q["unit"], False, None)
     # copies: restate earlier material of another voice (a countersubject),
     # transposed: {voice, start, length, src_voice, src_start, shift}
     for q in (copies or []):
         for t in range(q["start"], min(n, q["start"] + q["length"])):
-            seq_at[(t, q["voice"])] = (q["start"] - q["src_start"], q["shift"], q["src_voice"], q["start"])
+            # hard: written in (a planned sequence restatement), deg: diatonic
+            # transposition by scale steps instead of semitones
+            seq_at[(t, q["voice"])] = (q["start"] - q["src_start"], q["shift"], q["src_voice"], q["start"],
+                                       bool(q.get("hard")), q.get("deg"))
     forced = plan_tokens(p) if (force_entries and plan and p["has_plan"]) else None
     den = int(p["meter_tok"].split("_")[2]) if p["meter_tok"] != "METER_other" else 4
     pm = (ParallelMask(n_samples, nv, 16 // den)
           if (mask_parallels or no_crossing or repeat_penalty or melodic_rules) else None)
+    if pm is not None:
+        pm.hidden5 = bool(no_hidden_fifths)
     if pm is not None and melodic_rules:
         pm.strict = True
         pm.pedal = p.get("pedal")
@@ -613,8 +646,9 @@ def generate(model, p: dict, prompt_steps: int, n_samples: int, dev: str,
                 toks[:, pos] = forced[s, v]
                 stats["forced_tokens"] += n_samples
                 continue
-            if (force_sequences or copies) and not copy_bias and (s, v) in seq_at and s - seq_at[(s, v)][0] >= 0:
-                D, T, vs, c0 = seq_at[(s, v)]
+            if ((force_sequences or copies) and (s, v) in seq_at and s - seq_at[(s, v)][0] >= 0
+                    and (not copy_bias or seq_at[(s, v)][4])):
+                D, T, vs, c0, _hard, deg = seq_at[(s, v)]
                 ok = np.zeros(n_samples, dtype=bool)
                 for i in range(n_samples):
                     t0 = int(toks[i, music(s - D, vs)])
@@ -627,7 +661,8 @@ def generate(model, p: dict, prompt_steps: int, n_samples: int, dev: str,
                                 break
                     prev_t = int(toks[i, pos - nv]) if s > 0 else rest
                     if NOTE0 <= t0 < NOTE0 + N_NOTES:
-                        m = _in_scale(MIDI_LO + t0 - NOTE0 + T, T, p, s)
+                        m = (_diatonic(MIDI_LO + t0 - NOTE0, deg, p, s) if deg is not None
+                             else _in_scale(MIDI_LO + t0 - NOTE0 + T, T, p, s))
                         cand = NOTE0 + m - MIDI_LO
                         if not (NOTE0 <= cand < NOTE0 + N_NOTES):
                             continue
@@ -781,7 +816,7 @@ def generate(model, p: dict, prompt_steps: int, n_samples: int, dev: str,
                 if abs(s - climax["step"]) <= climax.get("window", 32):
                     logits[:, NOTE0:NOTE0 + N_NOTES] += 2.0 * ((c_ >= climax["peak"] - 3) & (c_ <= climax["peak"])).float()
             if copy_bias and (s, v) in seq_at and s - seq_at[(s, v)][0] >= 0:
-                D, T, vs, c0 = seq_at[(s, v)]
+                D, T, vs, c0, _hard, deg = seq_at[(s, v)]
                 for i in range(n_samples):
                     t0 = int(toks[i, music(s - D, vs)])
                     if t0 == hold and s == c0:
@@ -791,7 +826,8 @@ def generate(model, p: dict, prompt_steps: int, n_samples: int, dev: str,
                                 t0 = tb
                                 break
                     if NOTE0 <= t0 < NOTE0 + N_NOTES:
-                        m = _in_scale(MIDI_LO + t0 - NOTE0 + T, T, p, s)
+                        m = (_diatonic(MIDI_LO + t0 - NOTE0, deg, p, s) if deg is not None
+                             else _in_scale(MIDI_LO + t0 - NOTE0 + T, T, p, s))
                         cand = NOTE0 + m - MIDI_LO
                         if NOTE0 <= cand < NOTE0 + N_NOTES:
                             logits[i, cand] += copy_bias
@@ -799,7 +835,7 @@ def generate(model, p: dict, prompt_steps: int, n_samples: int, dev: str,
                         logits[i, t0] += copy_bias
                 stats["copy_steered"] = stats.get("copy_steered", 0) + n_samples
             if seq_bias and (s, v) in seq_at:
-                D, T, _, _ = seq_at[(s, v)]
+                D, T = seq_at[(s, v)][:2]
                 if s - D >= 0:
                     for i in range(n_samples):
                         t0 = int(toks[i, music(s - D, v)])
