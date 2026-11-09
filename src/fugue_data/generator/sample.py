@@ -403,6 +403,23 @@ class ParallelMask:
                             for nb in (x - 1, x + 1):
                                 if nb % 12 in sc:
                                     ban |= (c % 12 == nb % 12)
+                    # ...and the other way round: a note outside the key a
+                    # semitone from a key note in another voice (A against Ab)
+                    out_key = ~np.isin(c % 12, list(sc))
+                    for x in others:
+                        ban |= out_key & np.isin((c - x) % 12, (1, 11))
+                    if mn:
+                        # minor: never b6 with #6 or b7 with #7 at once
+                        rel = (c - kt) % 12
+                        orel = {(x - kt) % 12 for x in others}
+                        for lo_, hi_ in ((8, 9), (10, 11)):
+                            if lo_ in orel:
+                                ban |= rel == hi_
+                            if hi_ in orel:
+                                ban |= rel == lo_
+                    # a leap lands inside the key (Bach 5.5% outside, mostly by step)
+                    ext = sc | ({(kt + 9) % 12} if mn else set())
+                    ban |= (np.abs(d) > 2) & ~np.isin(c % 12, list(ext))
         p2 = self.prev2[i, v]
         if p2 >= 0 and abs(pv - p2) >= 7:
             back = (np.sign(d) == -np.sign(pv - p2)) & (np.abs(d) >= 1) & (np.abs(d) <= 2)
