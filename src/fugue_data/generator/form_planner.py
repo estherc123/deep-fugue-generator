@@ -625,7 +625,11 @@ def entry_pitches(form: dict, subject) -> list[list[int]]:
         elif e["kind"] == "stretto":
             lead = form["entries"][e["leader"]]
             lp = voices_pitch_cache[e["leader"]]
-            pitches = diatonic_shift(lp, (tonic + kd) % 12, kmin, e["interval"])
+            if e.get("real"):
+                # an exact copy of the leader (the subject's own intervals)
+                pitches = [m + e["interval"] for m in lp]
+            else:
+                pitches = diatonic_shift(lp, (tonic + kd) % 12, kmin, e["interval"])
             if form.get("areas"):
                 # decision plans may follow any voice: keep the line in its own register
                 pitches = _place(pitches, centres[e["voice"]])
@@ -636,6 +640,86 @@ def entry_pitches(form: dict, subject) -> list[list[int]]:
         voices_pitch_cache[k] = pitches
         out.append(pitches)
     return out
+
+
+def vet_strettos(form: dict, subject, max_harsh: float = 0.10) -> dict:
+    """Rule planner (paced plans): each stretto's follower is tried as an exact
+    copy of the leader and as the in-key (diatonic) copy, at three octaves;
+    the one with the fewest harsh clashes (minor 2nd / major 7th) over the
+    overlap is kept if it breaks no forbidden rule and clashes at most
+    max_harsh of the time (Bach's whole-texture rate ~9%). Otherwise the
+    stretto is dropped. (II/1, I/2 v7w bar 18: a diatonic copy at the 5th
+    turned C-B-C-G-Ab into C-Bb-C-G-A and rubbed F# against G throughout.)"""
+    from .bach_rules import FORBIDDEN, check
+    from .encode import MIDI_LO, NOTE0, STOI
+    S = form["subject_steps"]
+    s_on = subject[0][0]
+    rel = [(int((o - s_on) * STEPS_PER_Q), int(d * STEPS_PER_Q)) for o, d, _ in subject]
+    meter, tonic, mode = tuple(form["meter"]), form["tonic"], form["mode"]
+    ents = form["entries"]
+    drop = []
+    for k, e in enumerate(ents):
+        if e["kind"] != "stretto":
+            continue
+        L = ents[e["leader"]]
+        best = None
+        for real in (True, False):
+            for octv in (0, -1, 1):
+                e["real"], e["octave"] = real, octv
+                P = entry_pitches(form, subject)
+                if abs(np.mean(P[k]) - CENTRES[form["nv"]][e["voice"]]) > 9:
+                    continue
+                lo, hi = L["start"], e["start"] + S
+                g = np.full((hi - lo, 2), STOI["REST"], dtype=np.int16)
+                upper, lower = ((L, P[e["leader"]]), (e, P[k])) if L["voice"] < e["voice"] else ((e, P[k]), (L, P[e["leader"]]))
+                for col, (x, pp) in enumerate((upper, lower)):
+                    for (s_, d_), m in zip(rel, pp):
+                        t = x["start"] - lo + s_
+                        if 0 <= t < len(g):
+                            g[t, col] = NOTE0 + m - MIDI_LO
+                            g[t + 1:min(len(g), t + d_), col] = STOI["HOLD"]
+                st = e["start"] - lo
+                hits = check(g, meter=meter, tonic=tonic, mode=mode, start=st)
+                if any(h[0] in FORBIDDEN and h[0] not in ("final_cadence", "range") for h in hits):
+                    continue
+                snd = {}
+                harsh = 0
+                cur = [None, None]
+                tot = 0
+                for t in range(len(g)):
+                    for c_ in (0, 1):
+                        x = int(g[t, c_])
+                        if NOTE0 <= x < NOTE0 + 88:
+                            cur[c_] = x
+                        elif x != STOI["HOLD"]:
+                            cur[c_] = None
+                    if t >= st and None not in cur:
+                        tot += 1
+                        harsh += abs(cur[0] - cur[1]) % 12 in (1, 11)
+                        if cur[0] < cur[1]:
+                            harsh += 100                     # crossing: reject
+                share = harsh / max(1, tot)
+                if best is None or share < best[0]:
+                    best = (share, real, octv)
+        if best is None or best[0] > max_harsh:
+            drop.append(k)
+            e.pop("real", None)
+            e["octave"] = 0
+        else:
+            e["real"], e["octave"] = best[1], best[2]
+            e["harsh_overlap"] = round(best[0], 3)
+    if drop:
+        keep = [j for j in range(len(ents)) if j not in drop]
+        new_index = {j: i for i, j in enumerate(keep)}
+        out = []
+        for j in keep:
+            e = dict(ents[j])
+            if e["kind"] == "stretto":
+                e["leader"] = new_index[e["leader"]]
+            out.append(e)
+        form["entries"] = out
+        form["dropped_strettos"] = len(drop)
+    return form
 
 
 def prune_strettos(form: dict, subject) -> dict:
@@ -1098,6 +1182,8 @@ def plan_piece(subject, meter, mode, tonic, nv, seed=0, piece_id="planned", grou
     form = plan_form(subject, meter, mode, tonic, nv, rng, groups, paced=paced)
     form["episode_motives"] = motives
     form["sevenths"] = sevenths
+    if paced:
+        form = vet_strettos(form, subject)
     if motives and not paced:
         r2 = np.random.default_rng(seed + 977)
         for sec in form["sections"]:
