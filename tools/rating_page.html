@@ -8,6 +8,7 @@
   :root {
     --bg: #f6f5f1; --panel: #ffffff; --line: #dcd9d0; --text: #1d1d1b; --muted: #6b6a64;
     --accent: #8a5a00; --a: #2f6db5; --b: #b5452f; --good: #2e7d4f;
+    --rollbg: #1b1d22; --grid: rgba(255,255,255,0.08); --barline: rgba(255,255,255,0.18);
   }
   @media (prefers-color-scheme: dark) {
     :root:not([data-theme="light"]) {
@@ -22,15 +23,17 @@
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--bg); color: var(--text);
          font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
-  main { max-width: 720px; margin: 0 auto; padding: 28px 16px 60px; }
+  main { max-width: 980px; margin: 0 auto; padding: 28px 16px 60px; }
   h1 { font-size: 22px; margin: 0 0 4px; }
   .sub { color: var(--muted); margin: 0 0 22px; }
   .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 20px; }
   .meta { color: var(--muted); font-size: 14px; margin-bottom: 16px; }
-  .players { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
-  @media (max-width: 520px) { .players { grid-template-columns: 1fr; } }
+  .players { display: grid; grid-template-columns: 1fr; gap: 14px; }
+  .roll { width: 100%; height: 170px; display: block; border-radius: 6px; background: var(--rollbg); margin-top: 10px; cursor: pointer; }
+  .head { display: flex; align-items: center; gap: 12px; }
+  .head h2 { margin: 0; }
   .player { border: 1px solid var(--line); border-radius: 10px; padding: 14px; }
-  .player h2 { font-size: 15px; margin: 0 0 10px; }
+  .player h2 { font-size: 15px; }
   .player.A h2 { color: var(--a); } .player.B h2 { color: var(--b); }
   .bar { position: relative; height: 8px; background: var(--line); border-radius: 4px; margin: 12px 0 4px; overflow: hidden; }
   .bar .fill { position: absolute; left: 0; top: 0; bottom: 0; width: 0; }
@@ -72,22 +75,62 @@ async function load() {
   next();
 }
 
+const COLORS = ["#e8564f", "#f2b33d", "#55c26b", "#4aa3f0", "#b177e8", "#e86fb0"];
+let playing = null;   // {side, t0}
+
+function sideNotes(side) {
+  const real = (side === "A") !== cur.swapped ? "a" : "b";
+  return (cur.p.notes || {})[real] || [];
+}
+
+function draw(side, posQ) {
+  const cv = document.querySelector(`canvas.roll[data-side="${side}"]`);
+  if (!cv || !cur) return;
+  const dpr = window.devicePixelRatio || 1, W = cv.clientWidth, H = cv.clientHeight;
+  if (cv.width !== W * dpr) { cv.width = W * dpr; cv.height = H * dpr; }
+  const g = cv.getContext("2d"); g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, W, H);
+  const p = cur.p, all = [...(p.notes?.a || []), ...(p.notes?.b || [])];
+  if (!all.length) { g.fillStyle = "#888"; g.fillText("no note data for this pair", 10, 20); return; }
+  const lo = Math.min(...all.map(n => n[2])) - 2, hi = Math.max(...all.map(n => n[2])) + 2;
+  const L = p.lengthQ, x = q => 6 + (W - 12) * q / L, rowH = (H - 8) / (hi - lo + 1);
+  const y = m => 4 + (hi - m) * rowH;
+  const css = getComputedStyle(document.documentElement);
+  // bar lines
+  g.strokeStyle = css.getPropertyValue("--barline"); g.lineWidth = 1;
+  for (let b = 0; b <= L + 1e-6; b += p.barQ) { g.beginPath(); g.moveTo(x(b) + .5, 0); g.lineTo(x(b) + .5, H); g.stroke(); }
+  // lead-in shading
+  g.fillStyle = "rgba(255,255,255,0.05)"; g.fillRect(0, 0, x(p.cutQ), H);
+  for (const [on, d, m, v, fixed] of sideNotes(side)) {
+    const xx = x(on), ww = Math.max(2, x(on + d) - xx - 1), yy = y(m);
+    g.globalAlpha = on + d <= p.cutQ ? 0.55 : 1;
+    if (fixed) { g.fillStyle = "#ffffff"; g.fillRect(xx, yy, ww, Math.max(2, rowH)); g.strokeStyle = "#999"; g.strokeRect(xx + .5, yy + .5, ww - 1, Math.max(2, rowH) - 1); }
+    else { g.fillStyle = COLORS[v % COLORS.length]; g.fillRect(xx, yy, ww, Math.max(2, rowH)); }
+  }
+  g.globalAlpha = 1;
+  g.fillStyle = "#e8c547"; g.fillRect(x(p.cutQ) - 1, 0, 2, H);
+  if (posQ != null) { g.fillStyle = "rgba(255,255,255,0.9)"; g.fillRect(x(posQ), 0, 1.5, H); }
+}
+
+function drawBoth() { draw("A", playing?.side === "A" ? playing.pos : null); draw("B", playing?.side === "B" ? playing.pos : null); }
+
 function stop() {
   if (audio) { audio.pause(); audio = null; }
   if (raf) cancelAnimationFrame(raf);
+  playing = null;
   document.querySelectorAll(".fill").forEach(f => f.style.width = "0");
+  if (cur) drawBoth();
 }
 
 function play(side) {
   stop();
   const real = (side === "A") !== cur.swapped ? "a" : "b";
   audio = new Audio(`audio/${cur.p.id}_${real}.wav`);
-  const fill = document.querySelector(`.player.${side} .fill`);
-  audio.addEventListener("loadedmetadata", () => {
-    document.querySelectorAll(`.player .cut`).forEach(c => c.style.left = (100 * cur.p.lead_seconds / audio.duration) + "%");
-  });
+  playing = {side, pos: 0};
+  audio.addEventListener("ended", () => { playing = null; drawBoth(); });
   audio.play();
-  const tick = () => { if (!audio) return; if (audio.duration) fill.style.width = (100 * audio.currentTime / audio.duration) + "%"; raf = requestAnimationFrame(tick); };
+  const qs = cur.p.quarterSeconds || 0.55;
+  const tick = () => { if (!audio || !playing) return; playing.pos = audio.currentTime / qs; drawBoth(); raf = requestAnimationFrame(tick); };
   tick();
 }
 
@@ -109,15 +152,16 @@ function next() {
   if (!queue.length) { cur = null; card.innerHTML = `<div class="done">All pairs in this batch are rated. Thank you!</div>`; return; }
   const p = queue.shift();
   cur = {p, swapped: Math.random() < 0.5};
+  setTimeout(() => { drawBoth(); document.querySelectorAll("canvas.roll").forEach(c => c.onclick = () => play(c.dataset.side)); }, 0);
   card.innerHTML = `
     <div class="meta">${p.piece.replace(/_/g, " ")} · cut at bar ${p.bar}</div>
     <div class="players">
-      <div class="player A"><h2>Version A</h2><button onclick="play('A')">▶ Play A</button>
-        <div class="bar"><div class="fill"></div><div class="cut"></div></div></div>
-      <div class="player B"><h2>Version B</h2><button onclick="play('B')">▶ Play B</button>
-        <div class="bar"><div class="fill"></div><div class="cut"></div></div></div>
+      <div class="player A"><div class="head"><h2>Version A</h2><button onclick="play('A')">▶ Play A</button></div>
+        <canvas class="roll" data-side="A"></canvas></div>
+      <div class="player B"><div class="head"><h2>Version B</h2><button onclick="play('B')">▶ Play B</button></div>
+        <canvas class="roll" data-side="B"></canvas></div>
     </div>
-    <div class="legend">The yellow mark is where the two versions start to differ.</div>
+    <div class="legend">The yellow line is where the two versions start to differ. Colours are voices; white notes are the planned subject entries (the same in both). Click a roll to play it.</div>
     <div class="choose">
       <button class="pa" onclick="choose('A')">A is better</button>
       <button onclick="choose('same')">About the same</button>
@@ -132,6 +176,7 @@ document.addEventListener("keydown", e => {
   else if (e.key === "s" || e.key === "S") choose("same");
   else if (e.key === " ") { e.preventDefault(); stop(); }
 });
+window.addEventListener("resize", () => cur && drawBoth());
 load();
 </script>
 </body>

@@ -39,6 +39,24 @@ def _render(grid, name, path):
     render_wav(grid_to_score(grid, name), path)
 
 
+def note_list(grid, lead, fixed=None):
+    """Piano-roll notes from `lead` on: [onset_q, dur_q, midi, voice, written_in]."""
+    from .encode import MIDI_LO, NOTE0, STOI
+    out = []
+    n, nv = grid.shape
+    for v in range(nv):
+        cur = None
+        for s in range(lead, n + 1):
+            t = int(grid[s, v]) if s < n else -1
+            if cur is not None and (s == n or t != STOI["HOLD"]):
+                out.append([round((cur[0] - lead) / STEPS_PER_Q, 4), round((s - cur[0]) / STEPS_PER_Q, 4),
+                            cur[1], v, cur[2]])
+                cur = None
+            if s < n and NOTE0 <= t < NOTE0 + 88:
+                cur = (s, MIDI_LO + t - NOTE0, bool(fixed is not None and fixed[s, v]))
+    return out
+
+
 def make_pair(meta_path: Path, model, rng, bars: int, dev: str, subj_cache: dict):
     meta = json.loads(meta_path.read_text())
     pid, seed = meta["subject_from"], int(meta["seed"])
@@ -74,8 +92,10 @@ def make_pair(meta_path: Path, model, rng, bars: int, dev: str, subj_cache: dict
     a, bb = grids[0][:stop], grids[1][:stop]
     if (a[cut:] == bb[cut:]).all():
         return None
+    from .sample import plan_tokens
+    fixed = plan_tokens(p) >= 0
     return {"meta": meta, "form": form, "cut": cut, "stop": stop, "bar": bar, "a": a, "b": bb,
-            "ver": ver, "cfg": cfg}
+            "ver": ver, "cfg": cfg, "fixed": fixed[:stop]}
 
 
 def main(argv=None) -> int:
@@ -115,7 +135,10 @@ def main(argv=None) -> int:
             pairs = json.loads(listing.read_text()) if listing.exists() else []
             pairs.append({"id": pid, "piece": r["meta"]["subject_from"], "set": Path(args.set).name,
                       "bar": r["cut"] // r["bar"] + 1, "lead_bars": (r["cut"] - lead) / r["bar"],
-                          "lead_seconds": (r["cut"] - lead) / STEPS_PER_Q * QUARTER_SECONDS, "meter": r["meta"]["meter"]})
+                          "lead_seconds": (r["cut"] - lead) / STEPS_PER_Q * QUARTER_SECONDS, "meter": r["meta"]["meter"],
+                          "cutQ": (r["cut"] - lead) / STEPS_PER_Q, "lengthQ": (r["stop"] - lead) / STEPS_PER_Q,
+                          "barQ": r["bar"] / STEPS_PER_Q, "quarterSeconds": QUARTER_SECONDS,
+                          "notes": {sd: note_list(r[sd], lead, r["fixed"]) for sd in ("a", "b")}})
             listing.write_text(json.dumps(pairs, indent=1))
         made += 1
         print(f"{made}/{args.n} {pid}", flush=True)
