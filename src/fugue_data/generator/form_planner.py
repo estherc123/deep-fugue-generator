@@ -699,6 +699,9 @@ def prune_strettos(form: dict, subject) -> dict:
     return form
 
 
+SEVENTH_BONUS = 1.0
+
+
 def realise_plan(form: dict, subject, rng, piece_id="planned") -> dict:
     meter = tuple(form["meter"])
     mode, tonic, nv, n = form["mode"], form["tonic"], form["nv"], form["n_steps"]
@@ -834,7 +837,7 @@ def realise_plan(form: dict, subject, rng, piece_id="planned") -> dict:
             if final_entry and form.get("dim7_into_final"):
                 put(u - 1, S_(11, ("dim7",), (0,)))               # vii°7 into the last entry
             else:
-                put(u - 1, S_(7, ("maj", "dom7"), (0,)))
+                put(u - 1, S_(7, ("dom7",) if form.get("sevenths") else ("maj", "dom7"), (0,)))
             put(u - 2, S_(2, ("min", "hdim7", "dim", "min7"), (0, 1)) | S_(5, ("maj", "min"), (0, 1))
                 | S_(7, ("maj", "dom7"), (0,)))
     # sequences: fix root motion per chord span in the episode's target key
@@ -880,6 +883,11 @@ def realise_plan(form: dict, subject, rng, piece_id="planned") -> dict:
             fifth = (sc[(deg + 4) % 7] - r) % 12
             q = "maj" if third == 4 and fifth == 7 else "min" if third == 3 and fifth == 7 else \
                 "dim" if third == 3 and fifth == 6 else "aug"
+            if form.get("sevenths") and kind == "fifths":
+                # a chain of diatonic sevenths (each 7th prepared, resolving down)
+                sev = (sc[(deg + 6) % 7] - r) % 12
+                q = {("maj", 11): "maj7", ("maj", 10): "dom7", ("min", 10): "min7",
+                     ("dim", 10): "hdim7", ("dim", 9): "dim7"}.get((q, sev), q)
             for u in range(s_a // unit, min(U, max(s_a // unit + 1, s_b // unit))):
                 # the chain is in the target key; chord states are relative to
                 # the key in force at that unit
@@ -895,7 +903,7 @@ def realise_plan(form: dict, subject, rng, piece_id="planned") -> dict:
                 seq_list.append({"voice": v, "start": a, "unit": unit_steps, "statements": int(stm),
                                  "step": step})
     states = harmony.plan_chords(U, [keys_abs[min(n - 1, u * unit)] for u in range(U)], fixed, allowed, rng,
-                                 weak_notes=weak)
+                                 weak_notes=weak, seventh_bonus=SEVENTH_BONUS if form.get("sevenths") else 0.0)
     chord = np.ones(n, dtype=np.int16)
     bass = np.ones(n, dtype=np.int16)
     for u, st in enumerate(states):
@@ -1082,13 +1090,14 @@ def realise_plan(form: dict, subject, rng, piece_id="planned") -> dict:
 
 
 def plan_piece(subject, meter, mode, tonic, nv, seed=0, piece_id="planned", groups=None,
-               motives=False, paced=False):
+               motives=False, paced=False, sevenths=False):
     """groups: number of middle-section entry groups (default 2-4; 6-8 gives a
     fugue at the scale of BWV 543). motives: episodes worked from subject
     fragments (episode_motives)."""
     rng = np.random.default_rng(seed)
     form = plan_form(subject, meter, mode, tonic, nv, rng, groups, paced=paced)
     form["episode_motives"] = motives
+    form["sevenths"] = sevenths
     if motives and not paced:
         r2 = np.random.default_rng(seed + 977)
         for sec in form["sections"]:

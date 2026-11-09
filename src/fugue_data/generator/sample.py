@@ -136,6 +136,10 @@ class ParallelMask:
         # dissonant note"): per step the planned chord's triad pcs, or None
         self.triad_at = None
         self.forced_row = None                          # written-in tokens at this step
+        # harsh clashes (minor 2nd / major 7th / minor 9th): only as a passing
+        # or neighbour note (in by step, out by step) or a held suspension
+        # (Bach: 8.9% of sounding time, v7g 10.8%)
+        self.harsh = False
         # dissonance on a beat obliges the voice's next note to move by step
         # (1: either way, 2: down, the note having been held into the beat)
         self.oblig = np.zeros((n_samples, nv), dtype=np.int8)
@@ -204,6 +208,8 @@ class ParallelMask:
                                            or (abs(x - self.pitch[i, w]) % 12 == 5 and low in (x, self.pitch[i, w])))
                                for w in live)
                     if diss and self.prev2[i, v] >= 0 and abs(x - self.prev2[i, v]) > 2:
+                        self.oblig_hard[i, v] = True
+                    if self.harsh and any(w != v and abs(x - self.pitch[i, w]) % 12 in (1, 11) for w in live):
                         self.oblig_hard[i, v] = True
                     if self.oblig[i, v] or (len(pcs) >= 3 and _is_seventh(pcs)):
                         continue
@@ -376,6 +382,13 @@ class ParallelMask:
             if cadence_to is not None and (highest or lowest) and pv % 12 == (cadence_to + 11) % 12:
                 ban |= (c != pv + 1)
         pen += tritone_penalty * (np.abs(d) == 6)
+        if self.harsh:
+            oth_h = [now(w) for w in range(nv) if w != v and now(w) >= 0]
+            if oth_h:
+                hc = np.zeros(N_NOTES, dtype=bool)
+                for x in oth_h:
+                    hc |= np.isin(np.abs(c - x) % 12, (1, 11))
+                ban |= hc & (np.abs(d) > 2)                     # into a harsh clash only by step
         if self.diss_rules:
             others = [now(w) for w in range(nv) if w != v and now(w) >= 0]
             if others:
@@ -612,12 +625,12 @@ def generate(model, p: dict, prompt_steps: int, n_samples: int, dev: str,
              chord_bias: float = 0.0, melodic_rules: bool = False,
              bar_select: int = 0, select_lambda: float = 0.5,
              copies: list | None = None, copy_bias: float = 0.0, no_hidden_fifths: bool = False,
-             diss_rules: bool = False,
+             diss_rules: bool = False, harsh_rules: bool = False,
              density_target: float | None = None, density_weight: float = 0.5,
              climax: dict | None = None, final_chord: dict | None = None,
              scale_penalty: float = 0.0, beat_chord_bias: float = 0.0,
              warm_mask: int = 0, spin_bias: float = 0.0, line_weight: float = 0.0,
-             stop_step: int | None = None) -> tuple[np.ndarray, dict]:
+             stop_step: int | None = None, function_bias: float = 0.0) -> tuple[np.ndarray, dict]:
     """(n_samples, n_steps, nv) grids; the first prompt_steps are Bach's.
 
     With force_entries the plan's subject entries are written in note for note
@@ -741,6 +754,7 @@ def generate(model, p: dict, prompt_steps: int, n_samples: int, dev: str,
     if pm is not None:
         pm.hidden5 = bool(no_hidden_fifths)
         pm.diss_rules = bool(diss_rules)
+        pm.harsh = bool(harsh_rules)
         if diss_rules and "chord" in p:
             from .labels import QUALS as _Q, QUAL_NAMES as _QN
             pm.triad_at = [None if int(cc) < 2 else
@@ -800,6 +814,25 @@ def generate(model, p: dict, prompt_steps: int, n_samples: int, dev: str,
     from .report import beat_steps_of as _bso
     spin_D = max(1, _bso(p))
     s_end = n if stop_step is None else min(n, stop_step)
+    # the notes that make a planned seventh chord sound (Bach: a tritone on 21%
+    # of beats, v7g 8%): its 7th, and for V7 / vii its leading tone
+    func_pcs = [()] * n
+    if function_bias and "chord" in p:
+        from .labels import QUALS as _Q, QUAL_NAMES as _QN
+        for t in range(n):
+            cc = int(p["chord"][t])
+            if cc < 2:
+                continue
+            qn = _QN[(cc - 2) // 12]
+            r = (p["tonic"] + (cc - 2) % 12) % 12
+            tones = _Q[qn]
+            if len(tones) == 4:
+                pcs = [(r + tones[3]) % 12]
+                if qn == "dom7":
+                    pcs.append((r + 4) % 12)
+                elif qn in ("dim7", "hdim7"):
+                    pcs.append(r)
+                func_pcs[t] = tuple(pcs)
 
     def _last_attack(i, v, before, limit):
         """Pitch of voice v's last attack before step `before` (within limit steps)."""
@@ -1043,6 +1076,16 @@ def generate(model, p: dict, prompt_steps: int, n_samples: int, dev: str,
                         else:
                             logits[i, t0] += seq_bias
                     stats["seq_steered"] = stats.get("seq_steered", 0) + n_samples
+            if function_bias and func_pcs[s] and (s, v) not in seq_at:
+                for i in range(n_samples):
+                    pv_ = _last_attack(i, v, s, 4 * spin_D)
+                    if pv_ is None:
+                        continue
+                    if pv_ % 12 in func_pcs[s]:
+                        logits[i, hold] += function_bias          # prepared: hold it into the chord
+                    for m in range(pv_ - 2, pv_ + 3):
+                        if m != pv_ and m % 12 in func_pcs[s] and NOTE0 <= NOTE0 + m - MIDI_LO < NOTE0 + N_NOTES:
+                            logits[i, NOTE0 + m - MIDI_LO] += function_bias
             if spin_bias and (s, v) not in seq_at and s - spin_D >= 1:
                 # Fortspinnung: continue the voice's own figure of one beat
                 # earlier (same rhythm, same intervals, from where the line is now)

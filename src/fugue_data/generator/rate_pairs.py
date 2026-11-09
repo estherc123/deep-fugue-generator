@@ -65,7 +65,7 @@ def make_pair(meta_path: Path, model, rng, bars: int, dev: str, subj_cache: dict
     subject, meter, mode, tonic, nv = subj_cache[pid]
     p = plan_piece(subject, meter, mode, tonic, nv, seed=seed, piece_id=meta["name"],
                    groups=meta.get("groups"), motives=bool(meta.get("episode_motives")),
-                   paced=bool(meta.get("paced")))
+                   paced=bool(meta.get("paced")), sevenths=bool(meta.get("sevenths")))
     form = p["form"]
     bar, n = form["bar"], form["n_steps"]
     ver = int(rng.integers(1, 3))

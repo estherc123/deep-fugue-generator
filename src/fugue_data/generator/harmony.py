@@ -145,9 +145,12 @@ def key_prior(minor: bool) -> np.ndarray:
     return _PRIOR[minor]
 
 
+SEVENTH_SHARE = {"dom7": 1.0, "hdim7": 0.6, "dim7": 0.8, "min7": 0.25, "maj7": 0.0}
+
+
 def plan_chords(n_units: int, keys: list, fixed_notes: list, allowed: list | None,
                 rng: np.random.Generator, temperature: float = 1.0,
-                weak_notes: list | None = None) -> list:
+                weak_notes: list | None = None, seventh_bonus: float = 0.0) -> list:
     """Sample one state per unit.
 
     keys[u] = (tonic_pc, minor); fixed_notes[u] = pitch classes the plan fixes
@@ -187,6 +190,12 @@ def plan_chords(n_units: int, keys: list, fixed_notes: list, allowed: list | Non
                     if minor and (pc - kt) % 12 == 11 and (kt + 8) % 12 in pcs:
                         emit[u, i] += AUG2_CLASH
         emit[u] += key_prior(bool(minor))
+        if seventh_bonus:
+            # Bach's labelled chords are 43% sevenths (dom7 13%); the planner's 25%
+            for i, st in enumerate(STATES):
+                if st is not None and len(QUALS[st[1]]) == 4:
+                    # mostly the dominant-function sevenths (V7, vii-half-dim / dim7)
+                    emit[u, i] += seventh_bonus * SEVENTH_SHARE.get(st[1], 0.0)
         if allowed is not None and allowed[u] is not None:
             mask = np.full(S, -np.inf)
             mask[list(allowed[u])] = 0

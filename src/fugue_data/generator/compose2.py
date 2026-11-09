@@ -55,10 +55,10 @@ def audit_grid(g, p, start, fixed=None):
 
 
 def compose(subject, meter, mode, tonic, nv, name, model_path, samples, seed, out_root,
-            reference=None, groups=None, subject_from=None, motives=False, paced=False, **kw):
+            reference=None, groups=None, subject_from=None, motives=False, paced=False, sevenths=False, **kw):
     dev = "cuda"
     cfg = {**DEFAULTS, **{k: v for k, v in kw.items() if v is not None}}
-    p = plan_piece(subject, meter, mode, tonic, nv, seed=seed, piece_id=name, groups=groups, motives=motives, paced=paced)
+    p = plan_piece(subject, meter, mode, tonic, nv, seed=seed, piece_id=name, groups=groups, motives=motives, paced=paced, sevenths=sevenths)
     model, ck = load_model(ROOT / model_path, dev)
     out = out_root / name
     out.mkdir(parents=True, exist_ok=True)
@@ -110,7 +110,7 @@ def compose(subject, meter, mode, tonic, nv, name, model_path, samples, seed, ou
     meta = {"name": name, "model": model_path, "seed": seed, "n_steps": n, "prompt_steps": prompt,
             "prompt_quarters": prompt / STEPS_PER_Q, "plan_source": "planner", "split": "composed",
             "voices": nv, "meter": list(meter), "mode": mode, "tonic": tonic, "groups": groups,
-            "episode_motives": motives, "paced": paced,
+            "episode_motives": motives, "paced": paced, "sevenths": sevenths,
             "subject_from": subject_from, **cfg,
             "audit": audits, "repaired_notes": repaired, "stats": {k: v for k, v in stats.items() if not isinstance(v, list)}, "form": {k: v for k, v in p["form"].items() if k != "stretto_options"}}
     (out / "meta.json").write_text(json.dumps(meta, indent=1, default=str))
@@ -140,6 +140,12 @@ def main(argv=None) -> int:
     ap.add_argument("--motives", action="store_true", help="episodes worked from subject fragments")
     ap.add_argument("--spin", type=float, help="Fortspinnung: pull toward the voice's own last figure")
     ap.add_argument("--line-weight", type=float, help="bar selection reward per recurring figure")
+    ap.add_argument("--sevenths", action="store_true",
+                    help="harmony plan with Bach's share of seventh chords (V7 at cadences, 7th chains in sequences)")
+    ap.add_argument("--function-bias", type=float,
+                    help="pull toward the 7th / leading tone of planned seventh chords, by step or held")
+    ap.add_argument("--harsh", action="store_true",
+                    help="semitone / major-7th clashes only by step in and out (or suspended)")
     ap.add_argument("--diss-rules", action="store_true",
                     help="dissonances in and out by step; no natural against its altered form")
     ap.add_argument("--paced", action="store_true",
@@ -159,8 +165,9 @@ def main(argv=None) -> int:
         name = args.name or f"custom_s{args.seed}"
     out, audits = compose(subject, meter, mode, tonic, nv, name, args.model, args.samples, args.seed,
                           ROOT / args.out, ref, groups=args.groups, subject_from=args.subject_from, bar_select=args.bar_select, chord_bias=args.chord_bias,
-                          temperature=args.temperature, copy_bias=args.copy_bias, motives=args.motives, paced=args.paced,
-                          diss_rules=args.diss_rules or None, spin_bias=args.spin, line_weight=args.line_weight)
+                          temperature=args.temperature, copy_bias=args.copy_bias, motives=args.motives, paced=args.paced, sevenths=args.sevenths,
+                          diss_rules=args.diss_rules or None, spin_bias=args.spin, line_weight=args.line_weight,
+                          harsh_rules=args.harsh or None, function_bias=args.function_bias)
     print(out)
     print((out / "plan.txt").read_text())
     for k, a in enumerate(audits, 1):
