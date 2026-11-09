@@ -1053,6 +1053,15 @@ def realise_plan(form: dict, subject, rng, piece_id="planned") -> dict:
             continue
         qi, r = divmod(code - 2, 12)
         pcs = {(tonic + r + x) % 12 for x in QUALS[QUAL_NAMES[qi]]}
+        if form.get("paced"):
+            # a stable note: root, third or fifth of a major / minor chord (the
+            # 7th of the vii-dim7 before the last entry made a leap onto Ab
+            # over A in II/1, v7k bar 34)
+            if QUAL_NAMES[qi] in ("dim", "aug", "dim7", "hdim7"):
+                continue
+            pcs = {(tonic + r + x) % 12 for x in QUALS[QUAL_NAMES[qi]][:3]}
+            kd, kmin = key_rel[t]                         # and in the key (no borrowed b6)
+            pcs &= {(tonic + kd + x) % 12 for x in (MINOR if kmin else MAJOR)}
         cands = [m for m in range(peak - 3, peak + 1) if m % 12 in pcs]
         if not cands:
             continue

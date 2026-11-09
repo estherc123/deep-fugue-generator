@@ -132,9 +132,16 @@ class ParallelMask:
         # against its own altered form in another voice (F against F#)
         self.diss_rules = False
         self.key_at = None                              # (tonic pc, minor) per step
+        # leaps land on a consonant chord tone (the owner: "never jump to a
+        # dissonant note"): per step the planned chord's triad pcs, or None
+        self.triad_at = None
+        self.forced_row = None                          # written-in tokens at this step
         # dissonance on a beat obliges the voice's next note to move by step
         # (1: either way, 2: down, the note having been held into the beat)
         self.oblig = np.zeros((n_samples, nv), dtype=np.int8)
+        # a note leapt into that is dissonant: the voice's next note must move
+        # by step, without exception (the owner's rule)
+        self.oblig_hard = np.zeros((n_samples, nv), dtype=bool)
         self.pedal = None
         self.ahead = None
         self.lastp = np.full((n_samples, nv), -1)       # pitch before a rest
@@ -165,6 +172,7 @@ class ParallelMask:
             for v in range(prev_tokens.shape[1]):
                 if NOTE0 <= int(prev_tokens[i, v]) < NOTE0 + N_NOTES or int(prev_tokens[i, v]) == STOI["REST"]:
                     self.oblig[i, v] = 0
+                    self.oblig_hard[i, v] = False
         b = s - 1
         if b >= 0 and b % self.beat == 0 and not (self.pedal is not None and self.pedal[min(b, len(self.pedal) - 1)] == 2):
             for i in range(prev_tokens.shape[0]):
@@ -187,14 +195,54 @@ class ParallelMask:
                 if len(live) < 2:
                     continue
                 pcs = {int(self.pitch[i, v]) % 12 for v in live}
-                if len(pcs) >= 3 and _is_seventh(pcs):
-                    continue
+                low = min(self.pitch[i, w] for w in live)
                 for v in live:
-                    if self.onset[i, v] != b or self.oblig[i, v]:
+                    if self.onset[i, v] != b:
                         continue
                     x = self.pitch[i, v]
+                    diss = any(w != v and (abs(x - self.pitch[i, w]) % 12 in (1, 2, 6, 10, 11)
+                                           or (abs(x - self.pitch[i, w]) % 12 == 5 and low in (x, self.pitch[i, w])))
+                               for w in live)
+                    if diss and self.prev2[i, v] >= 0 and abs(x - self.prev2[i, v]) > 2:
+                        self.oblig_hard[i, v] = True
+                    if self.oblig[i, v] or (len(pcs) >= 3 and _is_seventh(pcs)):
+                        continue
                     if any(w != v and abs(x - self.pitch[i, w]) % 12 in (1, 2, 6, 10, 11) for w in live):
                         self.oblig[i, v] = 1
+
+    def forced_leaps(self, i: int, v: int) -> list:
+        """Pitches written in at this step, in other voices, reached by a leap:
+        they cannot resolve themselves, so nothing may clash with them."""
+        out = []
+        if self.forced_row is None:
+            return out
+        for w in range(self.pitch.shape[1]):
+            if w == v or not (NOTE0 <= int(self.forced_row[w]) < NOTE0 + N_NOTES):
+                continue
+            y, py = self.new[i, w], self.pitch[i, w]
+            if y >= 0 and py >= 0 and abs(y - py) > 2:
+                out.append(int(y))
+        return out
+
+    def hard_ban(self, i: int, v: int) -> np.ndarray:
+        """The owner's no-exception rules: after a leap onto a dissonance the
+        next note is a step; nothing clashes with a written-in leap."""
+        ban = np.zeros(N_NOTES, dtype=bool)
+        if not self.diss_rules:
+            return ban
+        c = self.cands
+        pv = self.pitch[i, v]
+        if self.oblig_hard[i, v] and pv >= 0:
+            d = np.abs(c - pv)
+            ban |= ~((d >= 1) & (d <= 2))
+        nv = self.pitch.shape[1]
+        now = [self.new[i, w] if self.new[i, w] != -2 else self.pitch[i, w] for w in range(nv) if w != v]
+        low = min([x for x in now if x >= 0], default=10 ** 6)
+        for y in self.forced_leaps(i, v):
+            ban |= np.isin(np.abs(c - y) % 12, (1, 2, 6, 10, 11))
+            # a fourth is a dissonance when its lower note is the bass
+            ban |= (np.minimum(c, y) <= low) & (np.abs(c - y) % 12 == 5)
+        return ban
 
     def decide(self, i: int, v: int, tok: int):
         self.new[i, v] = (MIDI_LO + tok - NOTE0 if NOTE0 <= tok < NOTE0 + N_NOTES
@@ -254,7 +302,7 @@ class ParallelMask:
 
 
     def copy_from(self, src: int, dst: np.ndarray):
-        for a in (self.pitch, self.onset, self.new, self.prev2, self.oblig, self.lastp, self.rest_from):
+        for a in (self.pitch, self.onset, self.new, self.prev2, self.oblig, self.oblig_hard, self.lastp, self.rest_from):
             a[dst] = a[src]
 
     def melodic_rules(self, i: int, v: int, leap_penalty: float = 2.0,
@@ -289,6 +337,9 @@ class ParallelMask:
             da = np.abs(approach - c)
             ban |= (da > 12) | (da == 11)
             pen += 1.5 * ((da == 10) | (da == 6))
+            if self.diss_rules:
+                # arrive at a written-in note by step or a small leap
+                pen += 0.75 * np.clip(da - 4, 0, 6)
         # unisons with a neighbouring voice: Bach 1.5% of sounding pairs,
         # generated 4.8% at weight 1.5, 3.1% at 1.5 with the later rules; two
         # voices on one pitch thin the texture (worst when a free voice
@@ -306,6 +357,9 @@ class ParallelMask:
             return ban, pen
         d = c - pv
         ban |= (np.abs(d) > 12) | (np.abs(d) == 11)     # ML-1: > octave, major 7th
+        if self.diss_rules and self.oblig_hard[i, v]:
+            # leapt into a dissonance: the next note moves by step, no exception
+            ban |= ~((np.abs(d) >= 1) & (np.abs(d) <= 2))
         if self.oblig[i, v]:                             # §3.0: resolve by step
             ok = (np.abs(d) >= 1) & (np.abs(d) <= 2)
             if self.oblig[i, v] == 2:
@@ -328,14 +382,27 @@ class ParallelMask:
                 diss = np.zeros(N_NOTES, dtype=bool)
                 for x in others:
                     diss |= np.isin(np.abs(c - x) % 12, (1, 2, 6, 10, 11))
-                # into a dissonance by leap: Bach 10-17%, mostly prepared by step
-                pen += DISS_LEAP_PEN * (diss & (np.abs(d) > 2))
-                if self.key_at is not None:
-                    kt, mn = self.key_at[min(self.s, len(self.key_at) - 1)]
+                # a leap may land on a dissonance (or a 7th) only if the voice can
+                # leave it by step: not when its next note is written in and is
+                # not a step away
+                if approach is not None:
+                    low = min(others)
+                    bad = np.zeros(N_NOTES, dtype=bool)
                     for x in others:
-                        nat = _natural_of((x - kt) % 12, mn)
-                        if nat is not None:
-                            ban |= (c % 12 == (kt + nat) % 12)
+                        ic = np.abs(c - x) % 12
+                        bad |= np.isin(ic, (1, 2, 6, 10, 11)) | ((ic == 5) & ((x == low) | (c < low)))
+                    da = np.abs(approach - c)
+                    ban |= (np.abs(d) > 2) & bad & ~((da >= 1) & (da <= 2))
+                if self.key_at is not None:
+                    # no semitone against a chromatic note (its natural form,
+                    # in either spelling: G or A against Ab in C major)
+                    kt, mn = self.key_at[min(self.s, len(self.key_at) - 1)]
+                    sc = {(kt + x) % 12 for x in ((0, 2, 3, 5, 7, 8, 10, 11) if mn else (0, 2, 4, 5, 7, 9, 11))}
+                    for x in others:
+                        if x % 12 not in sc:
+                            for nb in (x - 1, x + 1):
+                                if nb % 12 in sc:
+                                    ban |= (c % 12 == nb % 12)
         p2 = self.prev2[i, v]
         if p2 >= 0 and abs(pv - p2) >= 7:
             back = (np.sign(d) == -np.sign(pv - p2)) & (np.abs(d) >= 1) & (np.abs(d) <= 2)
@@ -634,6 +701,11 @@ def generate(model, p: dict, prompt_steps: int, n_samples: int, dev: str,
     if pm is not None:
         pm.hidden5 = bool(no_hidden_fifths)
         pm.diss_rules = bool(diss_rules)
+        if diss_rules and "chord" in p:
+            from .labels import QUALS as _Q, QUAL_NAMES as _QN
+            pm.triad_at = [None if int(cc) < 2 else
+                           {(p["tonic"] + (int(cc) - 2) % 12 + t) % 12 for t in _Q[_QN[(int(cc) - 2) // 12]][:3]}
+                           for cc in p["chord"]]
         if diss_rules:
             pm.key_at = [(((p["tonic"] + (int(k) - 1) // 2) % 12), bool((int(k) - 1) % 2)) if k > 0
                          else (p["tonic"], False) for k in p["key"]]
@@ -695,6 +767,8 @@ def generate(model, p: dict, prompt_steps: int, n_samples: int, dev: str,
                     if forced[s, v] >= 0:
                         for i in range(n_samples):
                             pm.decide(i, v, int(forced[s, v]))
+        if pm is not None:
+            pm.forced_row = forced[s] if forced is not None else None
         for v in range(nv):
             pos = music(s, v)                      # index of the token to predict
             if forced is not None and forced[s, v] >= 0:
@@ -722,6 +796,8 @@ def generate(model, p: dict, prompt_steps: int, n_samples: int, dev: str,
                         if not (NOTE0 <= cand < NOTE0 + N_NOTES):
                             continue
                         if pm is not None and mask_parallels and pm.banned(i, v)[cand - NOTE0]:
+                            continue
+                        if pm is not None and pm.hard_ban(i, v)[cand - NOTE0]:
                             continue
                         if pm is not None and no_crossing and pm.crossing_banned(i, v)[cand - NOTE0]:
                             continue
@@ -779,6 +855,12 @@ def generate(model, p: dict, prompt_steps: int, n_samples: int, dev: str,
             mask[sounding, hold] = 0
             if pm is not None:
                 for i in range(n_samples):
+                    hb = pm.hard_ban(i, v)
+                    if pm.diss_rules and pm.oblig_hard[i, v]:
+                        mask[i, rest] = float("-inf")       # resolve, do not drop out
+                    if pm.diss_rules and pm.pitch[i, v] >= 0 and pm.hard_ban(i, v)[pm.pitch[i, v] - MIDI_LO] \
+                            and pm.forced_leaps(i, v):
+                        mask[i, hold] = float("-inf")       # do not hold a clash under a written-in leap
                     b = pm.banned(i, v) if mask_parallels else np.zeros(N_NOTES, dtype=bool)
                     if no_crossing:
                         pm.below_next = None
@@ -823,6 +905,11 @@ def generate(model, p: dict, prompt_steps: int, n_samples: int, dev: str,
                             b = b | mb
                         else:
                             stats["melodic_relaxed"] = stats.get("melodic_relaxed", 0) + 1
+                    if pm.diss_rules and hb.any():
+                        # no exceptions: these outrank every other ban
+                        b = (b | hb) if not (b | hb).all() else hb
+                        if hb.all():
+                            b = np.zeros(N_NOTES, dtype=bool)
                         if mp.any():
                             logits[i, NOTE0:NOTE0 + N_NOTES] -= torch.tensor(mp, device=dev)
                     if final_chord is not None and s >= final_chord["from"]:
