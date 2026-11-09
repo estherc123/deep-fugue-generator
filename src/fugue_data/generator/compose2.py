@@ -138,6 +138,8 @@ def main(argv=None) -> int:
     ap.add_argument("--copy-bias", type=float, help="0 = write copies in literally")
     ap.add_argument("--groups", type=int, help="middle-section entry groups (6-8: BWV 543 scale)")
     ap.add_argument("--motives", action="store_true", help="episodes worked from subject fragments")
+    ap.add_argument("--diss-rules", action="store_true",
+                    help="dissonances in and out by step; no natural against its altered form")
     ap.add_argument("--paced", action="store_true",
                     help="Bach's pacing: exposition codettas, fewer keys, longer sequential episodes")
     args = ap.parse_args(argv)
@@ -155,7 +157,8 @@ def main(argv=None) -> int:
         name = args.name or f"custom_s{args.seed}"
     out, audits = compose(subject, meter, mode, tonic, nv, name, args.model, args.samples, args.seed,
                           ROOT / args.out, ref, groups=args.groups, subject_from=args.subject_from, bar_select=args.bar_select, chord_bias=args.chord_bias,
-                          temperature=args.temperature, copy_bias=args.copy_bias, motives=args.motives, paced=args.paced)
+                          temperature=args.temperature, copy_bias=args.copy_bias, motives=args.motives, paced=args.paced,
+                          diss_rules=args.diss_rules or None)
     print(out)
     print((out / "plan.txt").read_text())
     for k, a in enumerate(audits, 1):

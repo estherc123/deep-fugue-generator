@@ -126,6 +126,12 @@ class ParallelMask:
         # fifth (or twelfth) from another interval, any pair (Bach ~15 per 100
         # bars in four voices, v7m 53: the owner hears them as near-parallels)
         self.hidden5 = False
+        # dissonance treatment (tools/metrics/resolve.py: v7h steps into 66% of
+        # its dissonances and out of 66%, Bach 73% / 74%): a dissonance is
+        # approached by step and its voice leaves it by step; no natural
+        # against its own altered form in another voice (F against F#)
+        self.diss_rules = False
+        self.key_at = None                              # (tonic pc, minor) per step
         # dissonance on a beat obliges the voice's next note to move by step
         # (1: either way, 2: down, the note having been held into the beat)
         self.oblig = np.zeros((n_samples, nv), dtype=np.int8)
@@ -173,6 +179,22 @@ class ParallelMask:
                     x = self.pitch[i, v]
                     if x != B and (x - B) % 12 in (1, 2, 5, 6, 10, 11):
                         self.oblig[i, v] = 2 if self.onset[i, v] < b else 1
+        if self.diss_rules and b >= 0:
+            # off the beat too: a voice that has just struck a dissonance
+            # against any other voice must leave it by step
+            for i in range(prev_tokens.shape[0]):
+                live = [v for v in range(prev_tokens.shape[1]) if self.pitch[i, v] >= 0]
+                if len(live) < 2:
+                    continue
+                pcs = {int(self.pitch[i, v]) % 12 for v in live}
+                if len(pcs) >= 3 and _is_seventh(pcs):
+                    continue
+                for v in live:
+                    if self.onset[i, v] != b or self.oblig[i, v]:
+                        continue
+                    x = self.pitch[i, v]
+                    if any(w != v and abs(x - self.pitch[i, w]) % 12 in (1, 2, 6, 10, 11) for w in live):
+                        self.oblig[i, v] = 1
 
     def decide(self, i: int, v: int, tok: int):
         self.new[i, v] = (MIDI_LO + tok - NOTE0 if NOTE0 <= tok < NOTE0 + N_NOTES
@@ -300,6 +322,20 @@ class ParallelMask:
             if cadence_to is not None and (highest or lowest) and pv % 12 == (cadence_to + 11) % 12:
                 ban |= (c != pv + 1)
         pen += tritone_penalty * (np.abs(d) == 6)
+        if self.diss_rules:
+            others = [now(w) for w in range(nv) if w != v and now(w) >= 0]
+            if others:
+                diss = np.zeros(N_NOTES, dtype=bool)
+                for x in others:
+                    diss |= np.isin(np.abs(c - x) % 12, (1, 2, 6, 10, 11))
+                # into a dissonance by leap: Bach 10-17%, mostly prepared by step
+                pen += DISS_LEAP_PEN * (diss & (np.abs(d) > 2))
+                if self.key_at is not None:
+                    kt, mn = self.key_at[min(self.s, len(self.key_at) - 1)]
+                    for x in others:
+                        nat = _natural_of((x - kt) % 12, mn)
+                        if nat is not None:
+                            ban |= (c % 12 == (kt + nat) % 12)
         p2 = self.prev2[i, v]
         if p2 >= 0 and abs(pv - p2) >= 7:
             back = (np.sign(d) == -np.sign(pv - p2)) & (np.abs(d) >= 1) & (np.abs(d) <= 2)
@@ -336,6 +372,20 @@ class ParallelMask:
                     if ic in (0, 7):
                         ban |= (np.abs(c - xw) % 12 == ic) & (c != fv)
         return ban, pen
+
+
+DISS_LEAP_PEN = 2.0
+_SHARP = {False: {1, 6, 8}, True: {4, 6, 9}}       # chromatic degrees read as raised
+_FLAT = {False: {3, 10}, True: {1}}
+
+
+def _natural_of(rel: int, minor: bool):
+    """The natural form of a chromatic degree (F for F# in C), or None."""
+    if rel in _SHARP[minor]:
+        return (rel - 1) % 12
+    if rel in _FLAT[minor]:
+        return (rel + 1) % 12
+    return None
 
 
 def _is_seventh(pcs) -> bool:
@@ -456,6 +506,7 @@ def generate(model, p: dict, prompt_steps: int, n_samples: int, dev: str,
              chord_bias: float = 0.0, melodic_rules: bool = False,
              bar_select: int = 0, select_lambda: float = 0.5,
              copies: list | None = None, copy_bias: float = 0.0, no_hidden_fifths: bool = False,
+             diss_rules: bool = False,
              density_target: float | None = None, density_weight: float = 0.5,
              climax: dict | None = None, final_chord: dict | None = None,
              scale_penalty: float = 0.0, beat_chord_bias: float = 0.0,
@@ -582,6 +633,10 @@ def generate(model, p: dict, prompt_steps: int, n_samples: int, dev: str,
           if (mask_parallels or no_crossing or repeat_penalty or melodic_rules) else None)
     if pm is not None:
         pm.hidden5 = bool(no_hidden_fifths)
+        pm.diss_rules = bool(diss_rules)
+        if diss_rules:
+            pm.key_at = [(((p["tonic"] + (int(k) - 1) // 2) % 12), bool((int(k) - 1) % 2)) if k > 0
+                         else (p["tonic"], False) for k in p["key"]]
     if pm is not None and melodic_rules:
         pm.strict = True
         pm.pedal = p.get("pedal")

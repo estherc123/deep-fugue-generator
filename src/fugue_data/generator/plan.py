@@ -53,11 +53,27 @@ def realise(subject: list[tuple[Fraction, Fraction, int]], home: int, home_mode:
     hs = MAJOR if home_mode == "major" else MINOR
     ts = MAJOR if mode == "major" else MINOR
     degs = [_to_degree(m, home, hs) for _, _, m in subject]
-    first_deg = degs[0][0]
-    # keep the subject's first scale degree; the target tonic sits `interval` up
-    out = [_from_degree(D - first_deg, a, home + interval, ts) for D, a in degs]
-    base = _from_degree(first_deg, degs[0][1], home + interval, ts) - out[0]
-    out = [m + base for m in out]
+    # degree for degree: each note keeps its scale degree (and alteration) in
+    # the new key. (Until 2026-11-08 the degrees were counted from the first
+    # note, which rotated the scale for any subject not starting on the tonic:
+    # WTC II/1's F became F# even in C major.)
+    if hs is not ts:
+        # across modes the raised 6th / 7th of minor are major's own (B in C
+        # minor -> F# in G major, not G), and major's leading tone stays a
+        # leading tone in minor (raised), with a raised 6th before it
+        conv = []
+        for i, (D, a) in enumerate(degs):
+            d = D % 7
+            if hs is MINOR and d in (5, 6) and a == 1:
+                a = 0
+            elif hs is MAJOR and d == 6 and a == 0:
+                a = 1
+            elif hs is MAJOR and d == 5 and a == 0 and i + 1 < len(degs) \
+                    and degs[i + 1][0] % 7 == 6 and degs[i + 1][1] == 0 and degs[i + 1][0] > D:
+                a = 1
+            conv.append((D, a))
+        degs = conv
+    out = [_from_degree(D, a, home + interval, ts) for D, a in degs]
     k = round((near - out[0]) / 12)
     return [m + 12 * k for m in out]
 

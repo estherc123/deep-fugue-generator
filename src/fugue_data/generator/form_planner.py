@@ -270,8 +270,10 @@ def plan_form(subject, meter, mode, tonic, nv, rng, groups=None, paced=False) ->
             cand = outer or cand
         v1 = cand[int(rng.integers(len(cand)))]
         if ep_bars:
+            # the next entry's voice rests before it (Bach: half his rests of a bar
+            # or more end at that voice's entry; v7h had 40% more of them)
             sections.append({"type": "episode", "start": t, "end": start, "to_key": key,
-                             "rest_voice": v1 if rng.random() < 0.7 else None})
+                             "rest_voice": v1 if rng.random() < (0.45 if paced else 0.7) else None})
         grp = []
         if counter and g == 0:
             # counter-exposition: answer first, then the subject, in two voices
