@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fugue Excerpt Ratings</title>
+<style>
+  :root {
+    --bg: #f6f5f1; --panel: #ffffff; --line: #dcd9d0; --text: #1d1d1b; --muted: #6b6a64;
+    --accent: #8a5a00; --a: #2f6db5; --b: #b5452f; --good: #2e7d4f;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #0f1013; --panel: #181a1f; --line: #2a2d35; --text: #e8e6e1; --muted: #9a9890;
+      --accent: #e0b24a; --a: #6fa3e8; --b: #e88a6f; --good: #6fcf97;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #0f1013; --panel: #181a1f; --line: #2a2d35; --text: #e8e6e1; --muted: #9a9890;
+    --accent: #e0b24a; --a: #6fa3e8; --b: #e88a6f; --good: #6fcf97;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 720px; margin: 0 auto; padding: 28px 16px 60px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  .sub { color: var(--muted); margin: 0 0 22px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 20px; }
+  .meta { color: var(--muted); font-size: 14px; margin-bottom: 16px; }
+  .players { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  @media (max-width: 520px) { .players { grid-template-columns: 1fr; } }
+  .player { border: 1px solid var(--line); border-radius: 10px; padding: 14px; }
+  .player h2 { font-size: 15px; margin: 0 0 10px; }
+  .player.A h2 { color: var(--a); } .player.B h2 { color: var(--b); }
+  .bar { position: relative; height: 8px; background: var(--line); border-radius: 4px; margin: 12px 0 4px; overflow: hidden; }
+  .bar .fill { position: absolute; left: 0; top: 0; bottom: 0; width: 0; }
+  .A .fill { background: var(--a); } .B .fill { background: var(--b); }
+  .bar .cut { position: absolute; top: -2px; bottom: -2px; width: 2px; background: var(--accent); }
+  .legend { font-size: 12px; color: var(--muted); }
+  button { font: inherit; border: 1px solid var(--line); background: var(--panel); color: var(--text);
+           border-radius: 8px; padding: 9px 14px; cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  .choose { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; margin-top: 18px; }
+  .choose .pa { border-color: var(--a); } .choose .pb { border-color: var(--b); }
+  .keys { color: var(--muted); font-size: 13px; margin-top: 14px; }
+  kbd { border: 1px solid var(--line); border-radius: 4px; padding: 0 5px; font-size: 12px; }
+  .progress { margin: 18px 0 0; color: var(--muted); font-size: 14px; }
+  .done { text-align: center; padding: 30px 0; }
+  .flash { color: var(--good); min-height: 1.5em; font-size: 14px; margin-top: 8px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Which continuation is better?</h1>
+  <p class="sub">Each pair starts from the same opening. You hear about two bars before the cut
+    (yellow mark), then a different continuation. Pick the one with more musical sense:
+    singing lines, direction, a clear idea.</p>
+  <div class="card" id="card"></div>
+  <div class="progress" id="progress"></div>
+</main>
+<script>
+const card = document.getElementById("card"), progress = document.getElementById("progress");
+let pairs = [], rated = new Set(), queue = [], cur = null, audio = null, raf = null, nRated = 0;
+
+async function load() {
+  pairs = await (await fetch("/pairs.json", {cache: "no-store"})).json();
+  const rs = await (await fetch("/ratings", {cache: "no-store"})).json();
+  rs.forEach(r => rated.add(r.id));
+  nRated = rs.length;
+  queue = pairs.filter(p => !rated.has(p.id));
+  for (let i = queue.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [queue[i], queue[j]] = [queue[j], queue[i]]; }
+  next();
+}
+
+function stop() {
+  if (audio) { audio.pause(); audio = null; }
+  if (raf) cancelAnimationFrame(raf);
+  document.querySelectorAll(".fill").forEach(f => f.style.width = "0");
+}
+
+function play(side) {
+  stop();
+  const real = (side === "A") !== cur.swapped ? "a" : "b";
+  audio = new Audio(`audio/${cur.p.id}_${real}.wav`);
+  const fill = document.querySelector(`.player.${side} .fill`);
+  audio.addEventListener("loadedmetadata", () => {
+    document.querySelectorAll(`.player .cut`).forEach(c => c.style.left = (100 * cur.p.lead_seconds / audio.duration) + "%");
+  });
+  audio.play();
+  const tick = () => { if (!audio) return; if (audio.duration) fill.style.width = (100 * audio.currentTime / audio.duration) + "%"; raf = requestAnimationFrame(tick); };
+  tick();
+}
+
+async function choose(c) {
+  if (!cur) return;
+  stop();
+  // c is what the owner saw (A / B / same); store the real side
+  const real = c === "same" ? "same" : ((c === "A") !== cur.swapped ? "a" : "b");
+  const r = await fetch("/rate", {method: "POST", headers: {"Content-Type": "application/json"},
+                                   body: JSON.stringify({id: cur.p.id, choice: real, swapped: cur.swapped})});
+  if (!r.ok) { alert("Saving failed: is tools/rating_server.py running?"); return; }
+  nRated++;
+  next();
+}
+
+function next() {
+  stop();
+  progress.textContent = `${nRated} rated so far · ${queue.length} left in this batch`;
+  if (!queue.length) { cur = null; card.innerHTML = `<div class="done">All pairs in this batch are rated. Thank you!</div>`; return; }
+  const p = queue.shift();
+  cur = {p, swapped: Math.random() < 0.5};
+  card.innerHTML = `
+    <div class="meta">${p.piece.replace(/_/g, " ")} · cut at bar ${p.bar}</div>
+    <div class="players">
+      <div class="player A"><h2>Version A</h2><button onclick="play('A')">▶ Play A</button>
+        <div class="bar"><div class="fill"></div><div class="cut"></div></div></div>
+      <div class="player B"><h2>Version B</h2><button onclick="play('B')">▶ Play B</button>
+        <div class="bar"><div class="fill"></div><div class="cut"></div></div></div>
+    </div>
+    <div class="legend">The yellow mark is where the two versions start to differ.</div>
+    <div class="choose">
+      <button class="pa" onclick="choose('A')">A is better</button>
+      <button onclick="choose('same')">About the same</button>
+      <button class="pb" onclick="choose('B')">B is better</button>
+    </div>
+    <div class="keys"><kbd>1</kbd> play A · <kbd>2</kbd> play B · <kbd>A</kbd> / <kbd>B</kbd> choose · <kbd>S</kbd> same · <kbd>Space</kbd> stop</div>`;
+}
+
+document.addEventListener("keydown", e => {
+  if (e.key === "1") play("A"); else if (e.key === "2") play("B");
+  else if (e.key === "a" || e.key === "A") choose("A"); else if (e.key === "b" || e.key === "B") choose("B");
+  else if (e.key === "s" || e.key === "S") choose("same");
+  else if (e.key === " ") { e.preventDefault(); stop(); }
+});
+load();
+</script>
+</body>
+</html>

@@ -478,6 +478,28 @@ def _in_scale(m: int, T: int, p: dict, s: int) -> int:
     return m + d if (m + d) % 12 in scale else m - d
 
 
+def line_score(grid: np.ndarray, a: int, b: int, beat: int) -> float:
+    """How much the voices spin out their own figures in steps [a, b): per voice,
+    one-beat figures (rhythm + intervals) that repeat one of the voice's two
+    previous beats (Bach's free voices: 27% recur within 4 bars, v7q 18%)."""
+    def fig(col, t):
+        seg = col[t:t + beat]
+        on = [(k, int(x)) for k, x in enumerate(seg) if NOTE0 <= x < NOTE0 + N_NOTES]
+        if len(on) < 2:
+            return None
+        return tuple((k, y - x0) for (k, y), (_, x0) in zip(on[1:], on[:-1])) + (on[0][0],)
+    out = 0.0
+    for v in range(grid.shape[1]):
+        col = grid[:, v]
+        for t in range(a - a % beat, b - beat + 1, beat):
+            if t < 2 * beat:
+                continue
+            f = fig(col, t)
+            if f is not None and f in (fig(col, t - beat), fig(col, t - 2 * beat)):
+                out += 1.0
+    return out
+
+
 def _diatonic(m: int, deg: int, p: dict, s: int) -> int:
     """m moved deg steps along the planned key's scale at step s (a note
     outside the scale keeps its chromatic offset from the scale note below)."""
@@ -577,7 +599,8 @@ def generate(model, p: dict, prompt_steps: int, n_samples: int, dev: str,
              density_target: float | None = None, density_weight: float = 0.5,
              climax: dict | None = None, final_chord: dict | None = None,
              scale_penalty: float = 0.0, beat_chord_bias: float = 0.0,
-             warm_mask: int = 0) -> tuple[np.ndarray, dict]:
+             warm_mask: int = 0, spin_bias: float = 0.0, line_weight: float = 0.0,
+             stop_step: int | None = None) -> tuple[np.ndarray, dict]:
     """(n_samples, n_steps, nv) grids; the first prompt_steps are Bach's.
 
     With force_entries the plan's subject entries are written in note for note
@@ -757,7 +780,21 @@ def generate(model, p: dict, prompt_steps: int, n_samples: int, dev: str,
         # resolutions) is what it would have been without the break
         for s in range(max(1, prompt_steps - warm_mask), prompt_steps):
             pm.start_step(toks[:, music(s - 1, 0):music(s - 1, 0) + nv], s)
-    for s in range(prompt_steps, n):
+    from .report import beat_steps_of as _bso
+    spin_D = max(1, _bso(p))
+    s_end = n if stop_step is None else min(n, stop_step)
+
+    def _last_attack(i, v, before, limit):
+        """Pitch of voice v's last attack before step `before` (within limit steps)."""
+        for t in range(before - 1, max(-1, before - 1 - limit), -1):
+            tk = int(toks[i, music(t, v)])
+            if NOTE0 <= tk < NOTE0 + N_NOTES:
+                return MIDI_LO + tk - NOTE0
+            if tk == rest:
+                return None
+        return None
+
+    for s in range(prompt_steps, s_end):
         start = max(0, s - room_steps + 1)
         if pm is not None:
             pm.start_step(toks[:, music(s - 1, 0):music(s - 1, 0) + nv] if s > 0
@@ -989,6 +1026,24 @@ def generate(model, p: dict, prompt_steps: int, n_samples: int, dev: str,
                         else:
                             logits[i, t0] += seq_bias
                     stats["seq_steered"] = stats.get("seq_steered", 0) + n_samples
+            if spin_bias and (s, v) not in seq_at and s - spin_D >= 1:
+                # Fortspinnung: continue the voice's own figure of one beat
+                # earlier (same rhythm, same intervals, from where the line is now)
+                D = spin_D
+                for i in range(n_samples):
+                    t0 = int(toks[i, music(s - D, v)])
+                    if t0 == hold:
+                        logits[i, hold] += spin_bias
+                    elif NOTE0 <= t0 < NOTE0 + N_NOTES:
+                        pb = _last_attack(i, v, s - D, 2 * D)
+                        cur = _last_attack(i, v, s, 2 * D)
+                        if pb is None or cur is None:
+                            continue
+                        iv = (MIDI_LO + t0 - NOTE0) - pb
+                        m = _in_scale(cur + iv, iv, p, s)
+                        if NOTE0 <= NOTE0 + m - MIDI_LO < NOTE0 + N_NOTES:
+                            logits[i, NOTE0 + m - MIDI_LO] += spin_bias
+                stats["spin_steered"] = stats.get("spin_steered", 0) + n_samples
             raw_lp = torch.log_softmax(logits + mask, -1) if K > 1 else None
             logits = (logits + mask) / temperature
             probs = torch.softmax(logits, -1)
@@ -1008,7 +1063,7 @@ def generate(model, p: dict, prompt_steps: int, n_samples: int, dev: str,
                 for i in np.flatnonzero(todo):
                     pm.decide(i, v, int(toks[i, pos]))
         # ---- bar-level selection ------------------------------------------- #
-        if K > 1 and (s + 1 == n or bar_of[s + 1] != bar_of[s]):
+        if K > 1 and (s + 1 == s_end or bar_of[s + 1] != bar_of[s]):
             b0 = int(np.searchsorted(bar_of, bar_of[s]))
             grid_now = toks[:, pre_len:pre_len + (s + 1) * nv].reshape(n_samples, s + 1, nv)
             for gi in range(n_out):
@@ -1023,6 +1078,7 @@ def generate(model, p: dict, prompt_steps: int, n_samples: int, dev: str,
                     want = density_target * (s + 1 - a0) / max(1, s + 1 - b0) * scale
                     return density_weight * max(0.0, want - att)
                 scores = [bar_score(grid_now[i], a0, s + 1, meta) - select_lambda * lp_bar[i] + dens(i)
+                          - (line_weight * line_score(grid_now[i], a0, s + 1, spin_D) if line_weight else 0.0)
                           for i in idx]
                 best = idx[int(np.argmin(scores))]
                 stats.setdefault("bar_rule_cost", []).append(round(float(min(scores) + select_lambda * lp_bar[best]), 2))
