@@ -952,6 +952,10 @@ def generate(model, p: dict, prompt_steps: int, n_samples: int, dev: str,
             if pm is not None:
                 for i in range(n_samples):
                     hb = pm.hard_ban(i, v)
+                    if pm.diss_rules and next_forced is not None and next_forced[s, v] >= 0 and pm.pitch[i, v] >= 0 \
+                            and abs(int(pm.pitch[i, v]) - int(next_forced[s, v])) > 12:
+                        # do not hold a note into a written-in one more than an octave away
+                        mask[i, hold] = float("-inf")
                     if pm.diss_rules and pm.oblig_hard[i, v]:
                         mask[i, rest] = float("-inf")       # resolve, do not drop out
                     if pm.diss_rules and pm.pitch[i, v] >= 0 and pm.hard_ban(i, v)[pm.pitch[i, v] - MIDI_LO] \

@@ -1166,11 +1166,51 @@ def realise_plan(form: dict, subject, rng, piece_id="planned") -> dict:
         break
     p["climax"] = {"step": placed[0] if placed else peak_at, "peak": int(placed[1] if placed else peak),
                    "ceiling": ceil, "written": placed is not None}
+    if form.get("paced"):
+        _close_written_leaps(p, form, n, nv)
     p["plan_source"] = "planner"
     p["form"] = form
     p["prompt_steps"] = form["entries"][0]["start"] + form["subject_steps"]
     p["pedal_notes"] = [((tonic + q["degree"]) % 12, q["start"], q["end"]) for q in form["pedals"]]
     return p
+
+
+def _close_written_leaps(p, form, n, nv):
+    """Two written-in notes in a row in one voice (an entry, then a motive
+    fragment, a false entry, the climax note or a pedal) more than an octave
+    apart: move the later non-entry segment by octaves toward the earlier note
+    (the leap_big breaks of v7x all landed on written-in notes)."""
+    from .encode import MIDI_LO, NOTE0
+    role = p.get("role")
+    for v in range(nv):
+        atts = [t for t in range(n) if p["pnote"][t, v] >= 2]
+        k = 1
+        while k < len(atts):
+            t0, t1 = atts[k - 1], atts[k]
+            # only notes that follow each other in the line (no free note between)
+            if (p["pnote"][t0 + 1:t1, v] == 0).sum() > 4:
+                k += 1
+                continue
+            m0 = MIDI_LO + int(p["pnote"][t0, v]) - 2
+            m1 = MIDI_LO + int(p["pnote"][t1, v]) - 2
+            if abs(m1 - m0) <= 12 or (role is not None and role[t1, v] in (2, 3)):
+                k += 1
+                continue
+            # the segment starting at t1: consecutive written-in attacks
+            seg = [t1]
+            j = k + 1
+            while j < len(atts) and (p["pnote"][seg[-1] + 1:atts[j], v] == 0).sum() == 0:
+                seg.append(atts[j])
+                j += 1
+            sh = -12 if m1 > m0 else 12
+            while abs(m1 + sh - m0) > 12:
+                sh += -12 if m1 > m0 else 12
+            ms = [MIDI_LO + int(p["pnote"][t, v]) - 2 + sh for t in seg]
+            if min(ms) >= MIDI_LO and max(ms) < MIDI_LO + 88:
+                for t, m in zip(seg, ms):
+                    p["pnote"][t, v] = 2 + m - MIDI_LO
+                    p["grid"][t, v] = NOTE0 + m - MIDI_LO
+            k = j
 
 
 def plan_piece(subject, meter, mode, tonic, nv, seed=0, piece_id="planned", groups=None,
