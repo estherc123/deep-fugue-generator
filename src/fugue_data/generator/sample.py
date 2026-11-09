@@ -508,6 +508,9 @@ def _in_scale(m: int, T: int, p: dict, s: int) -> int:
     return m + d if (m + d) % 12 in scale else m - d
 
 
+VL12_OCT, VL12_OCT2, VL12_OCT_WIDE, VL12_IMPERFECT, VL12_SUSP = 1.6, 2.0, 0.6, 0.25, 0.8
+
+
 def line_score(grid: np.ndarray, a: int, b: int, beat: int) -> float:
     """How much the voices spin out their own figures in steps [a, b): per voice,
     one-beat figures (rhythm + intervals) that repeat one of the voice's two
@@ -630,7 +633,8 @@ def generate(model, p: dict, prompt_steps: int, n_samples: int, dev: str,
              climax: dict | None = None, final_chord: dict | None = None,
              scale_penalty: float = 0.0, beat_chord_bias: float = 0.0,
              warm_mask: int = 0, spin_bias: float = 0.0, line_weight: float = 0.0,
-             stop_step: int | None = None, function_bias: float = 0.0) -> tuple[np.ndarray, dict]:
+             stop_step: int | None = None, function_bias: float = 0.0,
+             vl12: bool = False) -> tuple[np.ndarray, dict]:
     """(n_samples, n_steps, nv) grids; the first prompt_steps are Bach's.
 
     With force_entries the plan's subject entries are written in note for note
@@ -814,6 +818,11 @@ def generate(model, p: dict, prompt_steps: int, n_samples: int, dev: str,
     from .report import beat_steps_of as _bso
     spin_D = max(1, _bso(p))
     s_end = n if stop_step is None else min(n, stop_step)
+    cad_win = np.zeros(n + 1, dtype=bool)
+    for c_ in ((p.get("form") or {}).get("cadences") or []):
+        st_ = int(c_["step"])
+        cad_win[max(0, st_ - spin_D):min(n, st_ + 1)] = True
+    cad_win[max(0, n - 2 * spin_D):] = True
     # the notes that make a planned seventh chord sound (Bach: a tritone on 21%
     # of beats, v7g 8%): its 7th, and for V7 / vii its leading tone
     func_pcs = [()] * n
@@ -1076,6 +1085,36 @@ def generate(model, p: dict, prompt_steps: int, n_samples: int, dev: str,
                         else:
                             logits[i, t0] += seq_bias
                     stats["seq_steered"] = stats.get("seq_steered", 0) + n_samples
+            if vl12 and pm is not None and s % spin_D == 0 and not cad_win[s]:
+                # VL-12 (research/bach_fugue_rules.md): on the beat, no unisons,
+                # few octaves (Bach 9.5% of voice pairs, v7g 20.6%), 3rds/6ths in
+                # two-voice texture, and suspensions made by the bass moving under
+                # a held upper note
+                cands = pm.cands
+                for i in range(n_samples):
+                    oth = [(w, int(pm.new[i, w]) if pm.new[i, w] != -2 else int(pm.pitch[i, w]))
+                           for w in range(nv) if w != v]
+                    oth = [(w, x) for w, x in oth if x >= 0]
+                    if not oth:
+                        continue
+                    two = len(oth) == 1
+                    pen = np.zeros(N_NOTES, dtype=np.float32)
+                    for w, x in oth:
+                        dd = np.abs(cands - x)
+                        pen += np.where(dd == 0, 1e4, 0.0)
+                        pen += np.where(dd == 12, VL12_OCT2 if two else VL12_OCT, 0.0)
+                        pen += np.where((dd >= 24) & (dd % 12 == 0), VL12_OCT_WIDE, 0.0)
+                        if two:
+                            pen -= np.where(np.isin(dd % 12, (3, 4, 8, 9)), VL12_IMPERFECT, 0.0)
+                    lowest_now = not any(
+                        (pm.new[i, w] if pm.new[i, w] != -2 else pm.pitch[i, w]) >= 0 for w in range(v + 1, nv))
+                    if lowest_now:
+                        for w, x in oth:
+                            held = pm.pitch[i, w] >= 0 and pm.new[i, w] == pm.pitch[i, w] and pm.onset[i, w] < s
+                            if held:
+                                ic = (x - cands) % 12
+                                pen -= np.where(np.isin(ic, (10, 11, 5, 1, 2)) & (cands < x), VL12_SUSP, 0.0)
+                    logits[i, NOTE0:NOTE0 + N_NOTES] -= torch.tensor(pen, device=dev)
             if function_bias and func_pcs[s] and (s, v) not in seq_at:
                 for i in range(n_samples):
                     pv_ = _last_attack(i, v, s, 4 * spin_D)

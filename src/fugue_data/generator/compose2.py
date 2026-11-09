@@ -144,6 +144,8 @@ def main(argv=None) -> int:
                     help="harmony plan with Bach's share of seventh chords (V7 at cadences, 7th chains in sequences)")
     ap.add_argument("--function-bias", type=float,
                     help="pull toward the 7th / leading tone of planned seventh chords, by step or held")
+    ap.add_argument("--vl12", action="store_true",
+                    help="VL-12: on the beat no unisons, few octaves, 3rds/6ths in 2 voices, suspensions")
     ap.add_argument("--harsh", action="store_true",
                     help="semitone / major-7th clashes only by step in and out (or suspended)")
     ap.add_argument("--diss-rules", action="store_true",
@@ -167,7 +169,8 @@ def main(argv=None) -> int:
                           ROOT / args.out, ref, groups=args.groups, subject_from=args.subject_from, bar_select=args.bar_select, chord_bias=args.chord_bias,
                           temperature=args.temperature, copy_bias=args.copy_bias, motives=args.motives, paced=args.paced, sevenths=args.sevenths,
                           diss_rules=args.diss_rules or None, spin_bias=args.spin, line_weight=args.line_weight,
-                          harsh_rules=args.harsh or None, function_bias=args.function_bias)
+                          harsh_rules=args.harsh or None, function_bias=args.function_bias,
+                          vl12=args.vl12 or None)
     print(out)
     print((out / "plan.txt").read_text())
     for k, a in enumerate(audits, 1):
