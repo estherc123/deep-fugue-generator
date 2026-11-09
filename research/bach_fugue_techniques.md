@@ -378,6 +378,8 @@ The probabilities are priors. Where a number comes from a source, the source fol
 | Even intensity throughout, or a climax by sudden contrast | Cumulative waves of intensity toward a high point, then resolution, with momentum stopped deliberately (pedal, simplification) | Belkin; Kerman via McDonald |
 | Stretti or pedals used because the textbook says so | Used "by artistic need"; many of the finest fugues have neither | Belkin; Prout §246 |
 
+
+**Add-on (vertical intervals on the beat).** "Thirds and sixths sparingly" (Prout §332) refers to *parallel passages*. It does not mean few 3rds/6ths on the beat. On WTC beat onsets the outer voices form a 3rd/6th 56% of the time (72% in 2-voice texture), and a unison/octave only 8% outside cadences (34% at cadence arrivals). The v7g/v7f compositions match the 3rd/6th share but have about 2.5× Bach's outer-voice octaves on the beat and half his suspensions. See rule VL-12 in `research/bach_fugue_rules.md` and `tools/metrics/beat_intervals.py`.
 ---
 
 ## Sources

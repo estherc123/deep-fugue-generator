@@ -180,6 +180,85 @@ Huron (*Music Perception* 19/1, 2001, "Tone and Voice", and the 2016 book) shows
 
 Use it as a score: the proportion of beat-level slices in which two voices attack together into P1/P8/P5. It is not a rule.
 
+### VL-12 Vertical intervals on the beat: imperfect consonance is the norm, perfect consonance is for cadences, **P (A for outer-voice unisons/octaves off the cadence)**
+
+- **Rule statement.** On beat onsets the outer voices (highest vs lowest sounding pitch) should mostly form 3rds and 6ths (incl. 10ths, 13ths). A unison or octave (incl. 15ths) between the outer voices on a beat belongs to cadence arrivals, the first and last sonority and pedal/doubling effects. A 5th (12th) is a normal but secondary interval. Dissonance on the beat is allowed only as a suspension (prepared, resolves down by step), an accented passing or neighbour tone (stepped to, stepped from within the beat), an appoggiatura (leapt to, resolved by step) or a chordal 7th / tritone of V7 or vii°(7), as in §3. Between inner pairs and with 3+ voices the rule **cannot be "all pairs 3rd/6th"**. A complete triad always contains a 5th or 4th between some pair (root–5th), so only the outer pair and 2-voice textures can follow the "3rds/6ths" rule closely.
+- **Not "essentially always".** The owner's observation is correct as a tendency, but Bach does not write 3rds/6ths on almost every beat. On WTC beat onsets the outer pair is a 3rd/6th on **56%** of beats (72% in 2-voice texture). The per-fugue rate ranges from 33% to 86%. About a quarter of the outer-voice beat intervals are dissonances or 4ths, most of them suspensions and chordal 7ths. A sampler that forces 3rds/6ths on every beat would remove Bach's suspensions and 7ths, which is the opposite of what v7g/v7f need (see below).
+- **Bach's measured rates** (project corpus, 48 WTC fugues, 7,927 beats with 2+ voices sounding; `tools/metrics/beat_intervals.py bach`; % of the pairs counted; beat as in §0, 3/8 = one beat per bar, compound meters = dotted beat; the phase comes from the corpus bar/beat features, so anacruses are handled):
+
+  | Pairs counted | P1/P8 | 3rd | 6th | P5 | P4 | 2nd | 7th | TT |
+  |---|---|---|---|---|---|---|---|---|
+  | all pairs, beat onsets (n = 23,745) | 9.5 | 30.4 | 20.3 | 11.6 | 8.9 | 6.6 | 6.9 | 5.8 |
+  | all pairs, downbeats | 9.5 | 29.4 | 17.8 | 11.6 | 9.5 | 8.5 | 8.0 | 5.6 |
+  | all pairs, off-beat attack points (contrast) | 10.3 | 23.6 | 19.4 | 11.5 | 11.5 | 8.0 | 8.7 | 6.9 |
+  | **outer pair, beat onsets** (n = 7,927) | **8.4** | **35.3** | **20.7** | 10.2 | 6.4 | 6.4 | 7.0 | 5.6 |
+  | outer pair, off-beat attack points | 11.6 | 25.3 | 18.6 | 11.1 | 9.8 | 8.2 | 9.0 | 6.3 |
+  | outer pair, 2-voice beats (n = 2,096) | 4.1 | 41.1 | 30.9 | 4.2 | 5.0 | 4.6 | 5.5 | 4.6 |
+  | outer pair, 3+ voices | 10.0 | 33.2 | 17.0 | 12.3 | 6.9 | 7.0 | 7.5 | 6.0 |
+  | outer pair, cadence arrival or the beat before (n = 204) | **34.3** | 34.8 | 6.9 | 11.8 | 4.9 | 1.0 | 4.4 | 2.0 |
+  | outer pair, not cadential | 7.8 | 35.3 | 21.0 | 10.2 | 6.4 | 6.5 | 7.1 | 5.7 |
+
+  - The beat preference is real but moderate. Outer 3rd/6th: 56.0% on beats vs 43.9% at off-beat attack points.
+  - Outer-voice perfect intervals on beats: 18.6% in total. By size: exact unison 0.1%, octave 2.2%, two or more octaves 6.2%, P5 1.8%, 12th or wider 8.4%. Bach's perfect intervals are almost all **compound**, i.e. the outer voices are far apart.
+  - Exact unisons among all beat pairs: 1.0%.
+  - Beats on which every pair is consonant (P4 against the lowest voice counted as dissonant, P4 between upper voices consonant): 54.0%.
+  - Parallel imperfects: after an outer 3rd/6th beat, the next beat is again a 3rd/6th in 55.4% of cases. Chains of three or more are the parallel-10ths/6ths sequences of §2.6 in `bach_fugue_techniques.md`. Prout §332 still says passages "in thirds or sixths … should be sparingly used, and, in any case, not for long together".
+  - **Dissonant pairs on beats** (5,582 = 23.5% of beat pairs). The heuristic classifier takes the voice that moves first as the dissonant one: suspension (prepared, resolves down by step) 37.5%; accented passing/neighbour tone 26.4%; appoggiatura 6.7%; prepared note rising by step (retardation, rising 7th over V4/3) 3.9%; both voices move together (chord-tone 7th/TT) 1.6%; other 23.8% (held chordal 7ths and tritones of V7/vii°7, pedal points, figuration that leaps away). The classifier is coarse: "other" is mostly chord-tone dissonance, not error.
+- **Composed sets** (same script, prompt bars skipped; 20 subjects × 2 samples each; half of the subjects are WTC, half organ/other):
+
+  | Measure | Bach WTC | v7g | v7f |
+  |---|---|---|---|
+  | outer pair 3rd/6th on beats | 56.0% | 54.0% | 54.1% |
+  | outer pair P1/P8 class on beats | **8.4%** | **20.9%** | **20.8%** |
+  | — of which exact unison / simple octave | 0.1 / 2.2% | 0.9 / 8.3% | 1.0 / 7.7% |
+  | outer P1/P8, 2-voice beats | **4.1%** | **17.1%** | **15.4%** |
+  | outer P1/P8, not cadential | 7.8% | 20.1% | 20.0% |
+  | outer perfect (P1/P8/P5) on beats | 18.6% | 32.6% | 33.2% |
+  | outer 2nd + 7th + TT on beats | 19.0% | 8.6% | 7.8% |
+  | beats with every pair consonant | 54.0% | 71.2% | 73.0% |
+  | exact unisons among all beat pairs | 1.0% | 3.2% | 3.4% |
+  | dissonant beat pairs that are suspensions | 37.5% | 19.0% | 17.9% |
+  | … accented passing/neighbour | 26.4% | 44.4% | 43.3% |
+  | … appoggiaturas | 6.7% | 17.6% | 19.0% |
+
+  On the WTC subjects alone the composed sets give the same picture: v7g outer P1/P8 20.2%, outer 3rd/6th 55.5%, every pair consonant 73.1%. **Conclusion:** the composed fugues already match Bach's 3rd/6th share. They differ elsewhere:
+  - (1) about **2.5× too many outer-voice unisons/octaves on beats**, 4× too many in 2-voice texture, and mostly close octaves rather than Bach's wide compound ones;
+  - (2) too few dissonances on the beat, and the ones they have are fresh accented notes rather than prepared suspensions.
+
+  The ear will hear these as "hollow" and as "consonant but without tension". Raising 3rds/6ths globally would not fix either.
+- **Exceptions** (do not penalize):
+  1. Cadence arrival beats and the beat before them. Bach's outer P1/P8 is 34% there.
+  2. The first sonority of the piece / of an entry over a held note, and the final chord.
+  3. Pedal points (§3.4).
+  4. A voice entering with the subject head when the interval is fixed by the subject/answer.
+  5. Compound octaves/12ths of two or more octaves in full texture, which are Bach's normal perfect intervals.
+  6. Dissonance on the beat of the §3 types; prepared suspensions are to be encouraged, not penalized.
+- **Suggested sampler enforcement** (token-level logit adjustment for the note that makes the outer pair sound on a beat onset, outside cadence windows). Keep it targeted, and A/B it by ear: the owner prefers by-ear results over global metric-chasing.
+  - **Ban** (already D-0, and should stay a ban): an unprepared, unresolved dissonance on a beat. That is a 2nd/7th/TT/4th-vs-bass that is not a suspension, not stepped to/from within the beat, not an appoggiatura and not a chord-tone 7th.
+  - **Ban** an exact unison between the outer voices on a beat (Bach 0.1%), except at the final chord.
+  - **Penalize** an outer simple octave (P8, and P1 between non-outer pairs) on a non-cadential beat with about **−1.1 log-prob**. That is the odds ratio needed to move 20.9% → ~8%: (0.08/0.92)/(0.21/0.79) ≈ 0.33, ln ≈ −1.1. In 2-voice texture use about **−1.6** (17% → 4%). Two or more octaves apart in 3+ voices: −0.4 at most.
+  - **Penalize** an outer P5 (not 12th) on a non-cadential beat with −0.3. Leave 12ths alone.
+  - **Small bonus** (+0.2 to +0.3) for an outer 3rd/6th in 2-voice texture only. With 3+ voices, no bonus: the 3rd/6th share already matches Bach.
+  - **Bonus** (+0.3 to +0.5) for *holding* (HOLD token) a note across the beat when the other voice's move makes a 7–6, 4–3, 9–8 or 2–3 suspension that the planner can resolve. Combine this with the existing suspension-form ban (D-SUS).
+  - Measure after each change with `tools/metrics/beat_intervals.py DIR`. Targets: outer P1/P8 class 8–10%, unison < 0.3%, suspensions ≥ 30% of beat dissonances, every-pair-consonant 55–65%.
+- **Sources.**
+  - Fux, *Gradus ad Parnassum* (1725), trans. Mann, *The Study of Counterpoint* (1965):
+    - first species: begin and end on a perfect consonance, use more imperfect than perfect consonances in between;
+    - second species: the downbeat half note must be consonant, and dissonance is allowed only as a passing tone on the weak part;
+    - third species: dissonance only on the weak quarters (cambiata excepted);
+    - fourth species: the only downbeat dissonance is the prepared syncopation resolving down by step [B].
+  - Hutchinson, *Music Theory for the 21st-Century Classroom*, "First Species Counterpoint", https://musictheory.pugetsound.edu/mt21c/FirstSpecies.html (begin/end on P8/P1; imperfect consonances approached freely; "do not use more than three consecutive 3rds or 6ths") [V].
+  - Kirnberger, *Die Kunst des reinen Satzes* (1771–79), trans. Beach & Thym, *The Art of Strict Musical Composition* (Yale 1982):
+    - essential dissonance (chordal 7th) vs "zufällig" (accidental) dissonance, which stands in for and delays a consonance; suspensions and accented passing notes are of the accidental kind and must resolve to the consonance they replace [B];
+    - terminology checked via Caplin's review, https://www.music.mcgill.ca/~caplin/kirnberger-review.pdf, and https://essaysonmusic.com/?p=27934 [V, summaries].
+  - Salzer & Schachter, *Counterpoint in Composition* (1969), chs. 2–5: imperfect consonances as the main intervals of a two-voice framework, perfect ones at the ends; the outer-voice framework of tonal music as 10ths/6ths; dissonance on the beat as suspension. The same view of the soprano–bass framework is in Aldwell & Schachter ch. 7 [B].
+  - Gauldin, *A Practical Approach to 18th-Century Counterpoint* (1988), chs. 3–6: Baroque practice adds accented passing tones and appoggiaturas on the beat to Fux's suspension [B].
+  - Kennan, *Counterpoint* (4th ed. 1999), ch. 2: in two-voice writing 3rds/6ths (and 10ths) are the staple; perfect intervals sparingly, chiefly at beginnings and cadences; avoid long parallel 3rds/6ths [B].
+  - Prout, *Fugue* (1891) §332, https://en.wikisource.org/wiki/Fugue_(Prout)/Chapter_9: "Passages for two parts in thirds or sixths, though not absolutely prohibited, should be sparingly used, and, in any case, not for long together" [V].
+  - Huron, "Tonal Consonance versus Tonal Fusion in Polyphonic Sonorities", *Music Perception* 9/2 (1991): 135–154. In Bach's polyphonic keyboard works the prevalence of vertical intervals follows tonal consonance, *except* that fusing intervals (unison, octave, fifth) are underused relative to their consonance. Consonance-seeking plus fusion-avoidance explains most of the variance in Bach's interval preferences. Summary via https://sonicfield.org/library/tonal-consonance-versus-tonal-fusion-in-polyphonic-sonorities [V, abstract/summary]. This is the closest published corpus result, and it matches the measurement above: v7g/v7f fall short exactly on fusion avoidance.
+  - Huron, "Tone and Voice", *Music Perception* 19/1 (2001), and *Voice Leading* (2016): the tonal-fusion principle and the onset-synchrony principle (see VL-11) [B].
+  - No published WTC census of beat-level interval classes was found. The figures above are the project's own.
+
 ---
 
 ## 2. Melodic rules per voice
@@ -284,6 +363,8 @@ The check should run at **two metric levels**:
 2. **Subdivision level** (eighths and sixteenths). Unaccented dissonances must be passing, neighbour, anticipation, escape, cambiata, or a member of an arpeggiated chord (implied harmony).
 
 In Bach's figuration a sixteenth note may leap to a dissonance that is a chord tone of the *implied* harmony (compound melody). Classify by the beat's harmonic reduction, not only by the instantaneous slice.
+
+Measured beat-level rates (share of beat dissonances that are suspensions, accented passing tones, appoggiaturas) are in VL-12.
 
 Source: Gauldin 1988, chs. 3–8 (his "modified species" for 18th-century counterpoint). Gauldin, "Fux to Bach" (contrasts Fux's strict stepwise control with Baroque accented dissonance and appoggiaturas). Kennan chs. 3–5.
 
@@ -633,6 +714,7 @@ Classify an entry as **broken** (F) if any of these hold:
 |---|---|---|---|---|---|
 | VL-1 | Parallel/contrary 8ves & unisons | consecutive slices, both move, ic 0→0 | F | phrase boundary only | octaves rarer than fifths; none between S/B in chorales (Dahn) |
 | VL-2 | Parallel/contrary 5ths | both move, ic 7→7 | F | E-cad anticipation (inner voice, ≤1/piece) | 25 syntactical consecutives in 5,600+ mm (~1/224 mm), 11 structural, 1 stepwise parallel (Dahn) |
+| VL-12 | Beat-onset vertical intervals | outer pair (top vs bottom sounding) ic on beat onsets; ban outer P1, penalize outer P8 (−1.1; −1.6 in 2 voices) and P5 (−0.3) off cadence windows | P (A: outer unison/8ve off the cadence) | cadence arrival ±1 beat, first/last chord, pedal, compound 8ves/12ths in full texture, §3 dissonances | outer 3rd/6th 56% of WTC beats (72% in 2-voice), P1/P8 8.4% (34% at cadences); 23.5% of beat pairs dissonant, 37.5% of them suspensions (project corpus) |
 | VL-3 | Accented (beat-to-beat) parallels | beat-level reduction | A | 5–6 interpolation | Fux/Kennan |
 | VL-4 | Hidden 8ve/5th outer voices, soprano leaps | similar motion into ic 0/7, V0–V3, Δsoprano > 2 | A (8ve: near-F) | step in soprano; same-chord arpeggiation | |
 | VL-5 | Unequal 5ths d5→P5 | ic 6→7, similar | F with bass, A upper | I–V4/3–I6 | |
@@ -713,6 +795,9 @@ Classify an entry as **broken** (F) if any of these hold:
 - von Hippel & Huron, "Why Do Skips Precede Reversals?", *Music Perception* 18/1 (2000).
 - Aarden & von Hippel, "Rules for Chord Doubling (and Spacing): Which Ones Do We Need?", *MTO* 10/2 (2004). https://www.mtosmt.org/issues/mto.04.10.2/mto.04.10.2.aarden_hippel.html
 - Fang et al., "Bach or Mock? A Grading Function for Chorales in the Style of J.S. Bach" (2020). https://arxiv.org/abs/2006.13329
+- Huron, "Tonal Consonance versus Tonal Fusion in Polyphonic Sonorities", *Music Perception* 9/2 (1991): 135–154 (VL-12). Summary: https://sonicfield.org/library/tonal-consonance-versus-tonal-fusion-in-polyphonic-sonorities
+- Kirnberger, *The Art of Strict Musical Composition*, trans. Beach & Thym (Yale, 1982); Caplin's review: https://www.music.mcgill.ca/~caplin/kirnberger-review.pdf (VL-12)
+- Felix Salzer & Carl Schachter, *Counterpoint in Composition* (McGraw-Hill, 1969; Columbia 1989) (VL-12; book, not read online)
 - Walter Hilse, "The Fugal Answer", *The American Organist* (April 2006). https://wp.agohq.org/wp-content/uploads/2019/11/The-Fugal-Answer.pdf
 
 **Web pages:**
@@ -720,6 +805,8 @@ Classify an entry as **broken** (F) if any of these hold:
 - Luke Dahn, "Consecutive Fifths & Octaves in the Bach Chorales": https://bach-chorales.com/ConsecutivesInChorales.htm
 - "Parallel Fifths in Bach" (wtfbach): https://wtfbach.substack.com/p/parallel-fifths-in-bach
 - Chorale guide, parallels: https://choraleguide.com/vl-parallels.php
+- Prout, *Fugue* ch. IX §332 (thirds and sixths "sparingly used"): https://en.wikisource.org/wiki/Fugue_(Prout)/Chapter_9
+- Hutchinson, "First Species Counterpoint": https://musictheory.pugetsound.edu/mt21c/FirstSpecies.html
 - Iowa State / intmus, voice-leading errors: https://intmus.github.io/inttheory/10-intro-part-writing/a2-voiceleadingerrors.html
 - UVM part-writing handout: https://www.uvm.edu/~dfeurzei/110/materials/partwriting.pdf
 - David Maves, "Invertible Counterpoint": https://mavesd.people.charleston.edu/invertiblecpt.htm

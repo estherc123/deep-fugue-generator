@@ -315,6 +315,7 @@ Full operational rules are in `research/bach_fugue_rules.md`. Corpus rates per 1
 - **VL-d TYPICAL. Spacing.** Adjacent upper voices are within an octave. The bass may be farther away. Keyboard fugues must stay playable by two hands (span ≤ a 10th per hand).
 - **VL-e TYPICAL. Independence.** Voices differ in rhythm. Avoid long homorhythm. A moving voice should be audible at every beat (the "motor" rhythm of Bach fugues).
 - **VL-f TYPICAL.** Entries are not shadowed. A free voice should not double the entering subject at the unison or octave, or sit in the same register and cross it, at its entry.
+- **VL-g TYPICAL. Vertical intervals on the beat.** The outer voices form 3rds/6ths (incl. 10ths/13ths) on most beats: 56% in the WTC, 72% in 2-voice texture. Unisons/octaves between them are kept for cadence arrivals (34% there, 8% elsewhere). Dissonance on the beat is mostly a prepared suspension. Full rule, Bach rates, composed-set comparison and sampler weights: VL-12 in `research/bach_fugue_rules.md`.
 
 ---
 
