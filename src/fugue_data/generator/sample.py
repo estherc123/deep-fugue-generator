@@ -637,7 +637,7 @@ def generate(model, p: dict, prompt_steps: int, n_samples: int, dev: str,
              scale_penalty: float = 0.0, beat_chord_bias: float = 0.0,
              warm_mask: int = 0, spin_bias: float = 0.0, line_weight: float = 0.0,
              stop_step: int | None = None, function_bias: float = 0.0,
-             vl12: bool = False) -> tuple[np.ndarray, dict]:
+             vl12: bool = False, complement: float = 0.0) -> tuple[np.ndarray, dict]:
     """(n_samples, n_steps, nv) grids; the first prompt_steps are Bach's.
 
     With force_entries the plan's subject entries are written in note for note
@@ -1092,6 +1092,17 @@ def generate(model, p: dict, prompt_steps: int, n_samples: int, dev: str,
                         else:
                             logits[i, t0] += seq_bias
                     stats["seq_steered"] = stats.get("seq_steered", 0) + n_samples
+            if complement and pm is not None and not cad_win[s] and (s, v) not in seq_at:
+                # complementary rhythm (Bach: 3+ voices strike together at 23% of
+                # attack steps, v7z 38%): a third voice striking with two others
+                # pays, so it rather holds while they move
+                for i in range(n_samples):
+                    k = sum(1 for w in range(nv) if w != v and pm.new[i, w] != -2
+                            and pm.new[i, w] >= 0 and pm.new[i, w] != pm.pitch[i, w])
+                    k += sum(1 for w in range(nv) if w != v and pm.new[i, w] != -2 and pm.new[i, w] >= 0
+                             and pm.new[i, w] == pm.pitch[i, w] and pm.onset[i, w] == s)
+                    if k >= 2:
+                        logits[i, NOTE0:NOTE0 + N_NOTES] -= complement
             if vl12 and pm is not None and s % spin_D == 0 and not cad_win[s]:
                 # VL-12 (research/bach_fugue_rules.md): on the beat, no unisons,
                 # few octaves (Bach 9.5% of voice pairs, v7g 20.6%), 3rds/6ths in
