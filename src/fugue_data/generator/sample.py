@@ -228,6 +228,9 @@ class ParallelMask:
             y, py = self.new[i, w], self.pitch[i, w]
             if y >= 0 and py >= 0 and abs(y - py) > 2:
                 out.append(int(y))
+            elif y >= 0 and py < 0:
+                # an entry's first note (after a rest): it must sound in consonance too
+                out.append(int(y))
         return out
 
     def hard_ban(self, i: int, v: int) -> np.ndarray:
