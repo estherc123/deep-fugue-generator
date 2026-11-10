@@ -81,7 +81,8 @@ def make_pair(meta_path: Path, model, rng, bars: int, dev: str, subj_cache: dict
     p["grid"][:cut] = g[:cut]
     keys = ("temperature", "key_bias", "chord_bias", "force_sequences", "no_crossing", "repeat_penalty",
             "melodic_rules", "bar_select", "copy_bias", "select_lambda", "scale_penalty", "beat_chord_bias",
-            "no_hidden_fifths", "diss_rules", "spin_bias", "line_weight", "density_target")
+            "no_hidden_fifths", "diss_rules", "spin_bias", "line_weight", "density_target",
+            "harsh_rules", "function_bias", "vl12", "complement")
     cfg = {k: meta[k] for k in keys if k in meta and meta[k] is not None}
     cfg = {**{k: v for k, v in DEFAULTS.items() if k not in cfg}, **cfg}
     with torch.no_grad():
