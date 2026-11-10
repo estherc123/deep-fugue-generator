@@ -497,7 +497,9 @@ def episode_motives(p, form, subject, key_rel, seq_list, rng):
             # for the leader, imitated by a second voice) is restated
             # literally, moved along the scale with the planned chord chain
             U, deg = {"fifths": (bar, -1), "rising56": (bar, 1)}.get(kind, (2 * beat, -2))
-            k = min(4, (b - bar - a) // U)
+            # three statements at most (Bach: 210 of 230 detected sequences);
+            # a fourth literal copy in every voice sounds mechanical
+            k = min(3, (b - bar - a) // U)
             if k >= 2 and act:
                 if prev is not None and rng.random() < 0.3 and all(v in act for v in prev[1]):
                     name, frag = prev[0]

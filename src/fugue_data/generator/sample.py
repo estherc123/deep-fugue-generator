@@ -550,7 +550,15 @@ def _diatonic(m: int, deg: int, p: dict, s: int) -> int:
     chrom = rel - sc[i]
     base = m - rel
     i2 = i + deg
-    return base + 12 * (i2 // 7) + sc[i2 % 7] + chrom
+    val = base + 12 * (i2 // 7) + sc[i2 % 7] + chrom
+    if chrom:
+        # a raised note that would land on the next scale note (F# two steps
+        # down in G minor -> D#=Eb, the same as G -> Eb): drop the alteration,
+        # so a neighbour figure keeps its shape instead of becoming a repeat
+        nxt = base + 12 * ((i2 + 1) // 7) + sc[(i2 + 1) % 7]
+        if val >= nxt:
+            val -= chrom
+    return val
 
 
 def key_bias_table(p: dict) -> np.ndarray:
