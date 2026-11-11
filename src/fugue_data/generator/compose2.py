@@ -144,6 +144,8 @@ def main(argv=None) -> int:
                     help="harmony plan with Bach's share of seventh chords (V7 at cadences, 7th chains in sequences)")
     ap.add_argument("--function-bias", type=float,
                     help="pull toward the 7th / leading tone of planned seventh chords, by step or held")
+    ap.add_argument("--sustain", type=float,
+                    help="texture plan: sustaining voices pay this for attacks off the beat")
     ap.add_argument("--complement", type=float,
                     help="penalty for a third voice striking together with two others (complementary rhythm)")
     ap.add_argument("--vl12", action="store_true",
@@ -172,7 +174,8 @@ def main(argv=None) -> int:
                           temperature=args.temperature, copy_bias=args.copy_bias, motives=args.motives, paced=args.paced, sevenths=args.sevenths,
                           diss_rules=args.diss_rules or None, spin_bias=args.spin, line_weight=args.line_weight,
                           harsh_rules=args.harsh or None, function_bias=args.function_bias,
-                          vl12=args.vl12 or None, complement=args.complement)
+                          vl12=args.vl12 or None, complement=args.complement,
+                          sustain_bias=args.sustain)
     print(out)
     print((out / "plan.txt").read_text())
     for k, a in enumerate(audits, 1):

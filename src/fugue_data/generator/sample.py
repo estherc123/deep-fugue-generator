@@ -645,7 +645,8 @@ def generate(model, p: dict, prompt_steps: int, n_samples: int, dev: str,
              scale_penalty: float = 0.0, beat_chord_bias: float = 0.0,
              warm_mask: int = 0, spin_bias: float = 0.0, line_weight: float = 0.0,
              stop_step: int | None = None, function_bias: float = 0.0,
-             vl12: bool = False, complement: float = 0.0) -> tuple[np.ndarray, dict]:
+             vl12: bool = False, complement: float = 0.0,
+             sustain_bias: float = 0.0) -> tuple[np.ndarray, dict]:
     """(n_samples, n_steps, nv) grids; the first prompt_steps are Bach's.
 
     With force_entries the plan's subject entries are written in note for note
@@ -1100,6 +1101,12 @@ def generate(model, p: dict, prompt_steps: int, n_samples: int, dev: str,
                         else:
                             logits[i, t0] += seq_bias
                     stats["seq_steered"] = stats.get("seq_steered", 0) + n_samples
+            tex = p.get("texture")
+            if sustain_bias and tex is not None and tex[s, v] == 1 and (s, v) not in seq_at:
+                # a sustaining voice: few attacks off the beat (none off the 8th grid)
+                w_ = 1.5 * sustain_bias if s % 2 else (sustain_bias if s % spin_D else 0.0)
+                if w_:
+                    logits[:, NOTE0:NOTE0 + N_NOTES] -= w_
             if complement and pm is not None and not cad_win[s] and (s, v) not in seq_at:
                 # complementary rhythm (Bach: 3+ voices strike together at 23% of
                 # attack steps, v7z 38%): a third voice striking with two others

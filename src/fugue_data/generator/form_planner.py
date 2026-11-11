@@ -1170,11 +1170,61 @@ def realise_plan(form: dict, subject, rng, piece_id="planned") -> dict:
                    "ceiling": ceil, "written": placed is not None}
     if form.get("paced"):
         _close_written_leaps(p, form, n, nv)
+        p["texture"] = texture_plan(form, n, nv)
     p["plan_source"] = "planner"
     p["form"] = form
     p["prompt_steps"] = form["entries"][0]["start"] + form["subject_steps"]
     p["pedal_notes"] = [((tonic + q["degree"]) % 12, q["start"], q["end"]) for q in form["pedals"]]
     return p
+
+
+def texture_plan(form, n, nv):
+    """(n, nv): 2 = an active voice (moves freely), 1 = a sustaining voice
+    (holds, moves mostly on beats), 0 = no plan. Bach keeps about two voices
+    active at a time (BWV 543: 1-2 active voices on 63% of beats; our
+    BWV 543 fugues ran 3+ voices on 66%): the voice with the subject and one
+    partner (the voice that just had the previous entry, i.e. the
+    countersubject), or the two voices carrying an episode's motive."""
+    tex = np.zeros((n, nv), dtype=np.int8)
+    if nv < 3:
+        return tex
+    S, bar = form["subject_steps"], form["bar"]
+    ents = sorted(form["entries"], key=lambda e: e["start"])
+    entered = set()
+    prev_voice = None
+    for k, e in enumerate(ents):
+        a, b = e["start"], min(n, e["start"] + S)
+        entered.add(e["voice"])
+        act = {e["voice"]}
+        if prev_voice is not None and prev_voice != e["voice"]:
+            act.add(prev_voice)
+        # a stretto partner or an overlapping entry is active too
+        for f in ents:
+            if f is not e and f["start"] < b and a < f["start"] + S:
+                act.add(f["voice"])
+        for v in range(nv):
+            if v in entered or v in act:
+                cur = tex[a:b, v]
+                tex[a:b, v] = np.maximum(cur, 2 if v in act else 1)
+        prev_voice = e["voice"]
+    for sec in form["sections"]:
+        if sec["type"] != "episode":
+            continue
+        a, b = sec["start"], min(n, sec["end"])
+        act = set(sec.get("motive_voices") or [])
+        if len(act) < 2:
+            # no motive pair: the two voices that sound most in the last entry go on
+            act |= {v for v in range(nv) if tex[max(0, a - 1), v] == 2}
+        act = set(list(act)[:2])
+        for v in range(nv):
+            # only overwrite free time (entries keep their own plan)
+            free = tex[a:b, v] == 0
+            tex[a:b, v][free] = 2 if v in act else 1
+    for c in form["cadences"]:
+        t = int(c["step"])
+        tex[max(0, t - bar):min(n, t + form["beat"]), :] = 0   # cadences: no plan
+    tex[max(0, n - 2 * bar):] = 0
+    return tex
 
 
 def _close_written_leaps(p, form, n, nv):
