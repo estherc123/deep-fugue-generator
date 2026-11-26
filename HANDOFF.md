@@ -1,5 +1,9 @@
 # Handoff: fugue generator (2026-11-05, updated 2026-11-06)
 
+> **Newer (2026-11-26):** read `HANDOFF_ARCHITECTURE.md` first. It covers the
+> overall structure, the current best set (v7t), the open flaws, and the next
+> goal: architecture improvements.
+
 Read this first, then `progress/generator.md` (the full history with every
 table), then the code paths below. Branch: `corrupted-bach-pairs`.
 
