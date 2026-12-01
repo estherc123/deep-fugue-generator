@@ -7,9 +7,9 @@
 A form planner, a harmony planner and a transformer write three- and four-voice fugues,<br>
 from the first lone voice to the final cadence.
 
-<a href="docs/media/fugue-a-minor.mp4"><img src="docs/media/fugue-a-minor.gif" width="840" alt="Scrolling piano roll of a four-voice fugue in A minor, the bass entering with the answer"></a>
+<a href="#listen"><img src="docs/media/fugue-a-minor.gif" width="840" alt="Scrolling piano roll of a four-voice fugue in A minor, the bass entering with the answer"></a>
 
-**[▶ Watch and listen with sound](docs/media/fugue-a-minor.mp4)** (2:51)
+**[▶ Listen to four fugues with sound](#listen)**
 
 </div>
 
@@ -30,39 +30,32 @@ Each piece comes out as MIDI, audio and a readable plan of its form.
 
 ## Listen
 
-Click a picture to open the video with sound. **Bright notes** are entries of the subject;
+Press play; the sound is on a synthesized pipe organ. **Bright notes** are entries of the subject;
 **dim notes** are everything written around them. Each voice has its own colour.
 
-<table>
-<tr>
-<td width="50%" valign="top">
-<a href="docs/media/fugue-a-flat-major.mp4"><img src="docs/media/fugue-a-flat-major.gif" alt="Fugue in A-flat major"></a>
-<br><b>Fugue in A-flat major</b> · 4 voices · 51 bars
-<br>Subject from Bach's BWV 886
-<br><a href="docs/media/fugue-a-flat-major.mp4">▶ Listen (3:10)</a>
-</td>
-<td width="50%" valign="top">
-<a href="docs/media/fugue-c-minor.mp4"><img src="docs/media/fugue-c-minor.gif" alt="Fugue in C minor"></a>
-<br><b>Fugue in C minor</b> · 3 voices · 40 bars
-<br>Subject from Bach's BWV 847, also heard upside down
-<br><a href="docs/media/fugue-c-minor.mp4">▶ Listen (2:10)</a>
-</td>
-</tr>
-<tr>
-<td width="50%" valign="top">
-<a href="docs/media/fugue-van-noordt.mp4"><img src="docs/media/fugue-van-noordt.gif" alt="Fugue in A minor on a subject by van Noordt"></a>
-<br><b>Fugue in A minor</b> · 4 voices · 61 bars
-<br>Subject by Anthoni van Noordt
-<br><a href="docs/media/fugue-van-noordt.mp4">▶ Listen (2:58)</a>
-</td>
-<td width="50%" valign="top">
-<a href="docs/media/fugue-a-minor.mp4"><img src="docs/media/fugue-a-minor.gif" alt="Fugue in A minor on the BWV 543 subject"></a>
-<br><b>Fugue in A minor</b> · 4 voices · 78 bars
-<br>Subject from Bach's BWV 543
-<br><a href="docs/media/fugue-a-minor.mp4">▶ Listen (2:51)</a>
-</td>
-</tr>
-</table>
+### Fugue in A minor
+
+4 voices · 78 bars · 2:51 · subject from Bach's BWV 543
+
+https://github.com/user-attachments/assets/d68709d4-5977-4895-8553-1a7e591ab60a
+
+### Fugue in A-flat major
+
+4 voices · 51 bars · 3:10 · subject from Bach's BWV 886
+
+https://github.com/user-attachments/assets/de77e62c-63e1-4b67-86db-98fc5aa282a9
+
+### Fugue in C minor
+
+3 voices · 40 bars · 2:10 · subject from Bach's BWV 847, also heard upside down
+
+https://github.com/user-attachments/assets/2d97b6b3-0460-455a-9091-f9a69e18353f
+
+### Fugue in A minor
+
+4 voices · 61 bars · 2:58 · subject by Anthoni van Noordt
+
+https://github.com/user-attachments/assets/4fef5562-22dc-4530-bd3a-2e20059b52e1
 
 > **What is Bach's and what isn't:** only the subject is taken from an existing piece. All four
 > source fugues were held out of training. The planner places the subject and works its fragments
