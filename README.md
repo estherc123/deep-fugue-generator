@@ -1,161 +1,135 @@
-# fugue-data
+<div align="center">
 
-Reproducible, provenance-tracked pipeline that builds a training-ready symbolic
-dataset of High-Baroque counterpoint (principally J. S. Bach) for a hybrid
-hard-constraint / learned-prior / RL fugue-composition system.
+# deep-fugue-generator
 
-Full specification: [`fugue_data_collection_pipeline_spec.md`](fugue_data_collection_pipeline_spec.md).
-Collected-dataset record: [`progress/`](progress/README.md).
+**Give it a melody. It composes a whole fugue in the style of J. S. Bach.**
 
-## Status
+A form planner, a harmony planner and a transformer write three- and four-voice fugues,<br>
+from the first lone voice to the final cadence.
 
-| Stage (Spec §29) | State |
+<a href="docs/media/fugue-a-minor.mp4"><img src="docs/media/fugue-a-minor.gif" width="840" alt="Scrolling piano roll of a four-voice fugue in A minor, the bass entering with the answer"></a>
+
+**[▶ Watch and listen with sound](docs/media/fugue-a-minor.mp4)** (2:51)
+
+</div>
+
+## What is this?
+
+A fugue grows out of one short melody, the **subject**. One voice states it alone, the others
+join in turn, and it then travels through new keys while every voice keeps singing its own line.
+It is one of the strictest forms in Western music, and Bach is its master.
+
+This project writes new ones. You supply the subject, and it produces:
+
+- **An exposition:** every voice enters in turn with the subject or its answer.
+- **A journey:** middle entries in related keys, joined by episodes spun from fragments of the subject.
+- **Real counterpoint:** independent voices checked against the voice-leading rules Bach followed.
+- **An ending:** a return home, a final entry and a cadence.
+
+Each piece comes out as MIDI, audio and a readable plan of its form.
+
+## Listen
+
+Click a picture to open the video with sound. **Bright notes** are entries of the subject;
+**dim notes** are everything written around them. Each voice has its own colour.
+
+<table>
+<tr>
+<td width="50%" valign="top">
+<a href="docs/media/fugue-a-flat-major.mp4"><img src="docs/media/fugue-a-flat-major.gif" alt="Fugue in A-flat major"></a>
+<br><b>Fugue in A-flat major</b> · 4 voices · 51 bars
+<br>Subject from Bach's BWV 886
+<br><a href="docs/media/fugue-a-flat-major.mp4">▶ Listen (3:10)</a>
+</td>
+<td width="50%" valign="top">
+<a href="docs/media/fugue-c-minor.mp4"><img src="docs/media/fugue-c-minor.gif" alt="Fugue in C minor"></a>
+<br><b>Fugue in C minor</b> · 3 voices · 40 bars
+<br>Subject from Bach's BWV 847, also heard upside down
+<br><a href="docs/media/fugue-c-minor.mp4">▶ Listen (2:10)</a>
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+<a href="docs/media/fugue-van-noordt.mp4"><img src="docs/media/fugue-van-noordt.gif" alt="Fugue in A minor on a subject by van Noordt"></a>
+<br><b>Fugue in A minor</b> · 4 voices · 61 bars
+<br>Subject by Anthoni van Noordt
+<br><a href="docs/media/fugue-van-noordt.mp4">▶ Listen (2:58)</a>
+</td>
+<td width="50%" valign="top">
+<a href="docs/media/fugue-a-minor.mp4"><img src="docs/media/fugue-a-minor.gif" alt="Fugue in A minor on the BWV 543 subject"></a>
+<br><b>Fugue in A minor</b> · 4 voices · 78 bars
+<br>Subject from Bach's BWV 543
+<br><a href="docs/media/fugue-a-minor.mp4">▶ Listen (2:51)</a>
+</td>
+</tr>
+</table>
+
+> **What is Bach's and what isn't:** only the subject is taken from an existing piece. All four
+> source fugues were held out of training. The planner places the subject and works its fragments
+> into the episodes; the model writes the free counterpoint.
+
+## How it works
+
+```mermaid
+flowchart LR
+    S([Subject]) --> F[Form planner<br/><i>entries, keys, episodes</i>]
+    F --> H[Harmony planner<br/><i>a chord for every unit</i>]
+    H --> N[Transformer<br/><i>writes the notes</i>]
+    N --> R[Rule-aware sampler<br/><i>8 candidates per bar</i>]
+    R --> A[Repair and audit]
+    A --> O([MIDI, audio, plan])
+    R -. next bar .-> N
+```
+
+| Stage | What it decides |
 | --- | --- |
-| 1. Repo structure & config | ✅ done |
-| 2. Source acquisition & provenance manifests | ✅ done — 187 real Bach movements, all gates pass |
-| 3. Canonical score schema | ✅ done — `schemas/canonical_score.schema.json` |
-| 4. WTC parsing & normalization | ✅ done — 48/48 fugues, 0 validation failures |
-| 5. BCFB parsing, grouping & cross-format checks | ✅ done — 143 variants→139 unique, 0 discrepancies |
-| 6. Canonical validation & hashing | ✅ done — exact/melodic/rhythm/per-voice hashes |
-| 7. Algomus annotation alignment | ✅ done — 804 labels over 23 fugues, 0 validation failures |
-| 8. Deduplication & complete-work splitting | ✅ done — 6 duplicate groups, 0 leakage failures |
-| 9. Model-view tokenization | ✅ done — 191 pieces, 0 round-trip failures |
-| 10. Excerpt proposal & review UI | ✅ built — 300 candidates; **approval pending a human** |
-| 11. Rule schema & diagnostics | ✅ done — 24 rules, 3 profiles, empirically calibrated |
-| 12–14. Valid & invalid generation | ✅ done — 10,000 + 10,000, all gates pass |
-| 15. Preference candidates & review UI | ✅ built — 3,150 pairs; **labels pending a human** |
-| 16. Exporters, validation, reports | ✅ done — 17/17 gates, build report written |
-| Training phase: corrupted-Bach pairs | ✅ built — 3,982 pairs, 5 corruption types, 0 gate failures; listening site via `python -m fugue_data.review.corruption_site` (`manifests/corruption_summary.json`) |
+| **Form planner** | The shape of the piece: voice order, tonal answers, keys, sequences, stretto, pedals, climax and coda. Rules whose probabilities come from studying Bach. |
+| **Harmony planner** | The chords, from a hidden Markov model fitted on 958 pieces, constrained by the subject entries and cadences. |
+| **Note model** | The notes: a 10-layer decoder-only transformer that sees the plan at every sixteenth-note step of every voice. |
+| **Sampler** | Which notes are allowed: forbidden voice leading is masked, and the best of 8 candidates is kept at each barline. |
+| **Repair and audit** | Any remaining forbidden breaks are fixed where possible, then counted and reported. |
 
-**Full 187-piece corpus normalized:** 48 WTC fugues + 139 BCFB chorales (143
-variants) in the canonical rational-time model, schema-validated (0 failures),
-5,843 bars / 93,584 note events.
+## How good is it?
 
-**WTC I structurally annotated:** all 804 Algomus reference labels over 23
-fugues aligned onto canonical scores — 368 subject entries, 174 countersubject
-entries, 102 cadences, 19 pedal points — with the staff→voice mapping verified
-empirically (0.969 mean note coverage vs 0.786 reversed) rather than assumed.
-**Deduplicated and split:** 191 pieces in 185 split units, WTC 36/6/6 and BCFB
-111/14/14 by unique work, all §13.5 leakage gates passing. Deduplication caught
-two duplicate pairs that work identity alone would have missed, including one
-byte-identical file shipped upstream under two names.
+Measured on the 40 fugues of the current set (10 held-out subjects, 4 fugues each):
 
-**Generated and exported:** 10,000 hard-valid synthetic fragments and 10,000
-controlled single-violation fragments (each with exactly one intended violation,
-8 rules at 12.5% apiece), 3,150 preference-pair candidates, 300 excerpt
-candidates, 5 training exports, **17/17 validation gates passing**, and a build
-report scoring 17/19 on §28's Definition of Done.
+- **Rule breaks:** 1 break of a forbidden voice-leading rule across all 40 fugues, and none in the
+  four above. Parallel fifths and octaves are among the rules checked.
+- **Not a copy:** in the four above, the longest run of intervals and rhythms the model shares with
+  any training piece is 9 to 12. For Bach's own held-out fugues, the median is 14.
+- **Still short of Bach:** free lines wander more than his (65% stepwise motion, against 71%), there
+  are fewer suspensions, and some episodes lack direction.
 
-**The 2 outstanding criteria both require a person** and the pipeline will not
-fake them (§27): 50–100 excerpts must be manually approved (§14.6) and ≥500
-preference pairs manually labelled (§18.6). Both review apps are built and
-working — see [`progress/generation.md`](progress/generation.md) §7.
+## Compose your own
 
-See [`progress/README.md`](progress/README.md),
-[`progress/normalization.md`](progress/normalization.md),
-[`progress/annotations.md`](progress/annotations.md),
-[`progress/splits.md`](progress/splits.md) and
-[`progress/generation.md`](progress/generation.md).
-
-## Quickstart
+Write a subject as `pitch:quarter-notes` and give its key (`--tonic 2` is D, counting semitones from C):
 
 ```bash
-python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt              # music21, jsonschema, pyyaml, ...
-
-# 1. Acquire all sources (clone → pin to SHA → checksum → manifest → verify counts)
-PYTHONPATH=src .venv/bin/python -m fugue_data.cli acquire --all
-# or a single source:  ... acquire --source bcfb
-
-# 2. Normalize WTC fugues → canonical rational-time scores + validate
-PYTHONPATH=src .venv/bin/python -m fugue_data.cli normalize --all
-
-# 3. Align Algomus structural annotations onto the canonical WTC I fugues
-PYTHONPATH=src .venv/bin/python -m fugue_data.cli annotate --source algomus
-
-# 4. Deduplicate and assign deterministic complete-work splits
-PYTHONPATH=src .venv/bin/python -m fugue_data.cli split          # or --seed N
-
-# 5. Model views, excerpts, generation, exports, gates, report
-PYTHONPATH=src .venv/bin/python -m fugue_data.cli tokenize
-PYTHONPATH=src .venv/bin/python -m fugue_data.cli propose-excerpts
-PYTHONPATH=src .venv/bin/python -m fugue_data.cli generate-valid     # ~59 min
-PYTHONPATH=src .venv/bin/python -m fugue_data.cli generate-invalid
-PYTHONPATH=src .venv/bin/python -m fugue_data.cli generate-pairs
-PYTHONPATH=src .venv/bin/python -m fugue_data.cli generate-corrupted   # ~1 min, 16+ cores
-PYTHONPATH=src .venv/bin/python -m fugue_data.cli export --all
-PYTHONPATH=src .venv/bin/python -m fugue_data.cli validate --all
-PYTHONPATH=src .venv/bin/python -m fugue_data.cli report
-# ...or the whole thing, stopping at the two human checkpoints:
-snakemake all --cores 16
-
-# Human review (the two steps the pipeline cannot do for you)
-PYTHONPATH=src .venv/bin/python -m fugue_data.review.app         # approve 50-100 excerpts
-PYTHONPATH=src .venv/bin/python -m fugue_data.review.pairs_app   # label 500+ pairs
-
-# 6. Regenerate the progress/ dataset record
-PYTHONPATH=src .venv/bin/python -m fugue_data.acquire.report
-PYTHONPATH=src .venv/bin/python -m fugue_data.annotations.progress
-PYTHONPATH=src .venv/bin/python -m fugue_data.splitting.progress
-
-# Tests
-.venv/bin/python -m pytest tests -q
+PYTHONPATH=src .venv/bin/python -m fugue_data.generator.compose2 \
+  --subject "D4:1 A4:1 F4:1/2 E4:1/4 D4:1/4 C#4:1/2 D4:1/4 E4:1/4 F4:1/2 G4:1/2 A4:1 D4:1" \
+  --meter 4/4 --mode minor --tonic 2 --voices 4 --samples 2 \
+  --name my_fugue --out data/review/my_fugues \
+  --motives --paced --diss-rules --spin 1.5 --line-weight 0.5 --vl12 --complement 2.0 --sustain 3.0
 ```
 
-## Layout
+Results land in `data/review/my_fugues/my_fugue/`. Composing needs a CUDA GPU and the trained model.
 
-```
-config/           sources.yaml (pinned SHAs), pipeline.yaml, annotations.yaml,
-                  splits.yaml, tokenizer.yaml, excerpts.yaml, generation.yaml,
-                  rules/ (registry + 3 severity profiles)
-schemas/          source_manifest, canonical_score, annotation, split_manifest,
-                  rule, violation, review, preference_pair, generation_request
-src/fugue_data/   acquire/ normalize/ annotations/ splitting/ tokenization/
-                  review/ constraints/ generation/ export/ validation/ report/
-data/raw/         immutable pinned checkouts (humdrum-wtc, algomus, bcfb)
-data/canonical/   191 canonical scores — 48 WTC fugues + 143 chorale variants
-data/annotations/ 23 aligned WTC I annotation sets (<piece_id>.json)
-data/tokenized/   grid + event model views, vocabulary.json
-data/proposed/    300 excerpt candidates with SVG/MIDI renders
-data/generated/   valid/ (10,000) invalid/ (10,000) preference_candidates/ (3,150)
-data/exports/     style, feasibility, constraint_critic, structure, preferences,
-                  metadata
-manifests/        sources.jsonl/csv, splits.jsonl/csv, duplicate_groups.json +
-                  acquire / normalization / annotation / split summaries
-reports/          per-fugue alignment reports (§11.4), splits.md (§12/§13),
-                  visual_qa/ (294 artefacts), build_report.json, pipeline.log.jsonl
-Snakefile         §22 orchestration with both human checkpoints
-progress/         human-readable record of the collected dataset
-```
+> [!NOTE]
+> Model weights and corpus data are not in the repository. The dataset is rebuilt from pinned public
+> sources (see [docs/dataset.md](docs/dataset.md)), and the note model is trained with
+> `fugue_data.generator.train` and `fugue_data.generator.dpo`.
 
-## Design notes
+## Explore the repository
 
-- **Determinism & provenance first.** Sources are pinned to full commit SHAs and
-  checked out detached; raw trees are immutable (`.git` stripped, per-file sha256).
-- **Acquisition is dependency-light** (stdlib + PyYAML) so it runs before the heavy
-  symbolic-music stack (`music21`, OR-Tools) is installed. Those land with §10
-  normalization.
-- **No faked coverage.** The one upstream gap (Algomus fugue 11 / BWV 856 has no
-  structural `.dez`) is recorded as a documented override, not papered over.
-- **Mappings are data, and are verified.** The Dezrann→canonical label mapping is
-  a versioned config file, not code. The staff→voice direction it depends on was
-  established by measuring how much of each labelled span the resolved voice
-  actually sounds, and that measurement is kept as a per-annotation gate.
-- **Inference is never dressed as source data.** Algomus does not distinguish
-  subject from answer; the pipeline derives it and records it in a separate
-  `entry_function` field with its derivation named, leaving the source-given
-  `type` untouched (§27). Split `mode` is likewise derived and labelled
-  `mode_source`, and validated against the WTC's own major/minor ordering (48/48).
-- **Splits are proved, not asserted.** The leakage gates verify every
-  `assignment_hash` and are themselves tested by tampering with a manifest and
-  requiring rejection.
-- **Generator and validator are separate on purpose** (§16.4). CP-SAT proposes;
-  acceptance is decided by re-deriving everything from the serialized fragment,
-  with no access to the solver's model.
-- **Rules are calibrated against Bach, not against textbooks** (§15.6). Every
-  hard rule was measured on 41 held-out pieces; four were corrected or demoted
-  because the corpus said they were wrong. `bach_empirical` now fires zero hard
-  violations on real Bach.
-- **Human review is never simulated.** Excerpt approvals and preference labels
-  stay empty until a person supplies them, and the exports, gates and build
-  report all say so rather than filling the gap.
+| Path | What's there |
+| --- | --- |
+| [`src/fugue_data/generator/`](src/fugue_data/generator) | Planners, note model, sampler and rule checker |
+| [`research/bach_fugue_techniques.md`](research/bach_fugue_techniques.md) | What makes a fugue good: form, episodes, climax |
+| [`research/bach_fugue_rules.md`](research/bach_fugue_rules.md) | Bach's voice-leading rules, and how strictly he keeps them |
+| [`progress/generator.md`](progress/generator.md) | The generator's development log, with measurements |
+| [`docs/dataset.md`](docs/dataset.md) | The dataset pipeline: acquisition, annotation, splits, tests |
+| [`tools/readme_media.py`](tools/readme_media.py) | Renders the videos on this page, organ included |
+
+## License
+
+[GNU AGPL v3](LICENSE). Source corpora keep their own licences, listed in [`config/sources.yaml`](config/sources.yaml).
