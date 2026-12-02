@@ -1,0 +1,296 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black}
+
+\newcommand{\todo}[1]{\textcolor{red}{[TODO: #1]}}
+
+\title{Planned Form, Learned Counterpoint:\\
+Hierarchical Generation of Complete Baroque Fugues}
+\author{\todo{Author Name}\\Independent Researcher\\\texttt{\todo{email}}}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+A fugue is one of the most constrained forms in Western music: a single subject must be stated exactly,
+answered tonally, carried through related keys, developed in episodes and stretti, and surrounded at every
+moment by independent voices that obey the voice-leading practice of the Baroque. Neural music models
+imitate the surface of Bach's counterpoint for a few bars but do not sustain this form; rule-based
+systems sustain the form but write stiff counterpoint. We present a hierarchical generator that writes
+complete three- and four-voice fugues from a given subject. A calibrated probabilistic planner decides the
+form (exposition, tonal answer, key journey, middle entries, stretti, episodes built from transformed
+subject fragments, cadences and pedals); a hidden Markov model fitted on 958 Baroque pieces plans the
+harmony; an 8.6M-parameter Transformer writes a beat-level contrapuntal skeleton of the whole piece; and a
+33.6M-parameter Transformer elaborates it into sixteenth-note counterpoint, conditioned on the current and
+next bar of the skeleton. Decoding combines hard contrapuntal masks, soft musical biases and bar-level
+best-of-$K$ selection. Conditioning on the plan reduces the perplexity of free (non-subject) voices in
+held-out Bach fugues from 6.78 to 3.18 at the beat level, and conditioning on the skeleton reduces
+sixteenth-note perplexity from 2.22 to 1.36. On ten held-out subjects, generated fugues reproduce every
+planned entry exactly, break no forbidden rule, and are compared to Bach and to a single-stage baseline
+on rule rates measured identically on both. Code, models and audio examples are public.
+\end{abstract}
+
+\section{Introduction}
+
+The fugue is a long-standing test case for algorithmic composition because it combines two kinds of
+constraint that most generators handle only one at a time. \emph{Global} constraints govern the form:
+the subject returns verbatim (or in a precisely defined transformation) in every voice, the answer is
+tonal, the keys of the middle entries follow a coherent plan, and episodes are built from the subject's
+own material \citep{mann1958}. \emph{Local} constraints govern the counterpoint: parallel perfect
+intervals are avoided, dissonances are prepared and resolved, voices stay independent and within range
+\citep{fux1725}. A model that has learned the local style but not the form produces convincing bars that
+do not add up to a fugue; a rule system that enforces the form tends to produce correct but lifeless lines.
+
+We address this by separating \emph{what happens} from \emph{how it sounds}. A form planner, whose
+probabilities are calibrated on Baroque fugues, decides the architecture and pins the subject entries
+into a score grid. Two learned models then fill in the music at two time scales: first one note per voice
+per beat, then the full sixteenth-note surface. A decoding layer enforces the rules that Bach keeps almost
+without exception as hard masks, expresses softer stylistic tendencies as logit biases, and selects among
+several candidates per bar.
+
+\paragraph{Contributions.}
+\begin{itemize}
+  \item A four-stage hierarchical architecture (form $\rightarrow$ harmony $\rightarrow$ beat skeleton
+        $\rightarrow$ sixteenth-note diminution) that generates complete fugues of 40--130 bars from a
+        subject alone (Section~\ref{sec:method}).
+  \item An \emph{anticipatory interleaved} conditioning scheme in which every sixteenth-note decision sees
+        the skeleton of both the current and the next bar (Section~\ref{sec:stage3}).
+  \item A motivic episode planner that slices the subject into cells and develops them by diminution,
+        expansion, inversion and evolving variation inside polyphonic sequences
+        (Section~\ref{sec:stage1}).
+  \item An evaluation protocol that measures generated music and Bach's own fugues with the same
+        rule-rate metrics, per 100 bars, so that ``correct'' is defined relative to Bach rather than to a
+        textbook (Section~\ref{sec:eval}).
+\end{itemize}
+
+\section{Related Work}
+
+\paragraph{Rule-based and recombinant systems.}
+Ebcio\u{g}lu's CHORAL \citep{ebcioglu1988} harmonised chorales with several hundred hand-written rules.
+Cope's EMI \citep{cope1996} produced Bach-style pieces, including fugues, by recombining fragments
+of Bach's own music; its form is borrowed rather than planned from a new subject. Herremans and Chew
+\citep{herremans2017morpheus} constrain long-term repetition patterns and tension in an optimisation
+framework.
+
+\paragraph{Neural models of Bach.}
+DeepBach \citep{hadjeres2017deepbach}, BachBot \citep{liang2017bachbot} and Coconet
+\citep{huang2017coconet} generate convincing four-part chorales, a texture without subject entries,
+episodes or modulation plans. Music Transformer \citep{huang2019musictransformer} improves long-range
+coherence through relative attention but does not enforce form. Hierarchical generation guided by
+explicit structure has been explored for melody \citep{dai2021hierarchical}; we apply the idea to
+multi-voice counterpoint, where the structure itself (entries, stretti, sequences) must be
+contrapuntally valid.
+
+\paragraph{Fugue analysis.}
+Giraud et al.\ \citep{giraud2015fugue} detect subjects, countersubjects, cadences and pedals in Bach's
+fugues; their reference annotations \citep{algomus} are among the data we use to calibrate and evaluate
+our planner.
+
+\section{Data}
+\label{sec:data}
+
+The corpus is drawn from public symbolic sources: the 48 fugues of the Well-Tempered Clavier
+\citep{humdrumwtc}, Bach chorales \citep{bcfb}, organ fugues from KernScores \citep{sapp2005kernscores},
+the Art of Fugue, the Musical Offering, the Inventions, and other Baroque keyboard and ensemble works
+(Corelli, Couperin, Frescobaldi, Scarlatti, Handel, Vivaldi, Pergolesi). Every piece is quantised to a
+sixteenth-note grid with one token per voice per step (\textsc{rest}, \textsc{hold}, or a MIDI pitch
+21--108). An automatic labeller annotates each step with local key, chord root, quality and inversion,
+cadences, pedal points, voice activity and detected subject entries. Pieces are split by complete work,
+with duplicate detection, into 784 training, 86 validation and 68 test pieces; the test fugues are never
+seen in training. The harmony model is fitted on 958 training-split pieces; the form planner is calibrated
+on 108 Baroque training fugues.
+
+\section{Method}
+\label{sec:method}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[node distance=4mm, every node/.style={font=\small},
+  box/.style={draw, rounded corners, align=center, minimum height=10mm, inner sep=3pt},
+  arr/.style={-{Stealth[length=2mm]}}]
+\node[box] (s) {Subject};
+\node[box, right=of s] (f) {Stage 1\\form \& motives\\{\scriptsize rules, calibrated}};
+\node[box, right=of f] (h) {Stage 1.5\\harmony\\{\scriptsize HMM}};
+\node[box, right=of h] (k) {Stage 2\\beat skeleton\\{\scriptsize 8.6M Transformer}};
+\node[box, right=of k] (d) {Stage 3\\16th diminution\\{\scriptsize 33.6M Transformer}};
+\node[box, below=6mm of d] (r) {best-of-8 per bar,\\repair, audit};
+\draw[arr] (s) -- (f); \draw[arr] (f) -- (h); \draw[arr] (h) -- (k); \draw[arr] (k) -- (d);
+\draw[arr] (d) -- (r);
+\end{tikzpicture}
+\caption{The generator. Stage 1 pins every subject entry, pedal tone and episode motive into the score
+grid; later stages fill in the remaining notes.}
+\label{fig:pipeline}
+\end{figure}
+
+Figure~\ref{fig:pipeline} shows the pipeline. Its input is a subject (a melody with meter, mode and
+tonic), either taken from a held-out piece or supplied by the user; its output is a complete
+multi-voice score.
+
+\subsection{Stage 1: form and motivic plan}
+\label{sec:stage1}
+
+The planner is a probabilistic program whose choice probabilities and section lengths are calibrated to
+measurements on the training fugues; it is not trained by gradient descent. It decides:
+\begin{itemize}
+  \item \textbf{Exposition:} the voice entry order and the answer, real or tonal (a subject beginning
+        $\hat5\!\rightarrow\!\hat1$ is answered $\hat1\!\rightarrow\!\hat5$), with an optional codetta.
+  \item \textbf{Key journey:} groups of middle entries in Baroque-typical related keys
+        (e.g.\ i $\rightarrow$ III $\rightarrow$ VII $\rightarrow$ iv $\rightarrow$ i), including
+        inverted entries, false entries, and stretti. Candidate stretti are vetted by the fraction of
+        overlapping time that forms harsh intervals (at most 10\%).
+  \item \textbf{Cadences and pedals:} perfect and half cadences, deceptive cadences, Neapolitan and
+        diminished-seventh approaches, Picardy thirds, dominant and tonic pedals.
+  \item \textbf{Episodes:} the subject is sliced into head, inner and tail cells. Each episode takes a
+        cell and transforms it (diminution, augmentation, inversion, extension) or evolves the cell used
+        in the previous episode, with a recency penalty that discourages verbatim reuse. Cells are placed
+        in two- or three-voice polyphonic sequences of 3--4 statements (descending fifths, rising 5--6,
+        falling 6--3, rising steps).
+  \item \textbf{Texture:} which voice is the active partner of the subject, which voices sustain, and
+        windows in which a countersubject should return.
+\end{itemize}
+All entries, pedal tones and episode motives are written into a grid of \emph{pinned} notes that the
+later stages must reproduce exactly.
+
+\subsection{Stage 1.5: harmony}
+
+A bigram hidden Markov model over 217 chord states (root relative to the local key, quality, inversion),
+with separate tables for major and minor, is fitted by counting on the labelled training pieces (add-$k$
+smoothing, $k=0.05$). One chord per beat is drawn by forward filtering and backward sampling, constrained
+so that the chord agrees with every pinned note, cadences follow predominant $\rightarrow$ V(7)
+$\rightarrow$ I, pedals stay consonant, and sequences follow their planned root progression. A smoothness
+term favours stepwise bass motion and first inversions over repeated root-position leaps.
+
+\subsection{Stage 2: beat skeleton}
+\label{sec:stage2}
+
+The skeleton model writes one token per voice per beat for the entire piece: a pitch and an attribute in
+$\{$on-beat, held, off-beat$\} \times \{$sustaining, active$\}$. Voices are ordered bass, soprano, then
+inner voices within each beat, so that the outer-voice frame is decided first. Each position is
+conditioned on beat-aligned plan features (meter, mode, local key, chord, bass, cadence countdown, pedal,
+pinned notes). The model is a causal Transformer \citep{vaswani2017attention} with 8.58M parameters
+($d=320$, 6 layers, 5 heads, context 2048, which covers about 128 bars of four voices) that factorises
+$P(\text{pitch}\mid h)\,P(\text{attr}\mid h,\text{pitch})$. Plan, chord and key features are dropped
+during training (with probability 0.15, 0.10 and 0.05) so that the model also learns an unconditional
+prior, and pieces are randomly transposed; fugues are up-weighted relative to chorales.
+
+At inference, hard masks enforce the keyboard compass, a maximum leap of an octave, no beat-to-beat
+parallel or hidden fifths and octaves, no doubled leading tone, no cross relations, and resolution of
+suspensions. Planned sequences are realised by diatonically transposing the first statement's skeleton.
+
+\subsection{Stage 3: sixteenth-note diminution}
+\label{sec:stage3}
+
+The diminution model turns the skeleton into the final surface: passing and neighbour tones,
+suspensions, figuration and rhythm. Its input interleaves
+\[
+\texttt{[PREFIX, SUBJ]}\;\;\texttt{[SKEL}_k\texttt{]}\;\texttt{[SKEL}_{k+1}\texttt{]}\;\texttt{[MUSIC}_k\texttt{]}\;\;
+\texttt{[SKEL}_{k+1}\texttt{]}\;\texttt{[SKEL}_{k+2}\texttt{]}\;\texttt{[MUSIC}_{k+1}\texttt{]}\;\dots
+\]
+so every sixteenth-note decision in bar $k$ sees both the skeleton of bar $k$ and the skeleton of the bar
+it is heading towards; each token embeds features of both itself and the next token, so the boundaries
+between skeleton and music segments are explicit. The model is a causal Transformer with 33.59M
+parameters ($d=512$, 10 layers, 8 heads, context 3072). The skeleton is dropped with probability 0.08
+during training, which allows classifier-free guidance \citep{ho2021cfg} towards the skeleton at
+inference.
+
+\subsection{Decoding}
+
+Generation proceeds bar by bar with three layers of control.
+\textbf{Hard masks} remove tokens that would create forbidden events: parallel fifths and octaves, hidden
+fifths and octaves between the outer voices, voice crossing, augmented seconds, doubled leading tones,
+leaps onto dissonance, unresolved dissonance, bare two-voice dissonance on the beat, and pitches outside
+the compass.
+\textbf{Soft biases}, applied only within the unmasked set, pull towards the planned key and chord, the
+skeleton pitch at each beat onset, stepwise recovery after leaps, returning countersubject material,
+the planned texture, and reuse of the voice's own recent figures (\emph{Fortspinnung}).
+\textbf{Best-of-$K$ selection}: $K=8$ candidates are sampled for each bar and scored by rule penalties,
+exposed dissonance, skeleton adherence and log-probability; the best one is kept and all candidates
+continue from it.
+After generation, a repair pass searches single notes or short windows to remove any remaining forbidden
+rule break, minimising forbidden breaks, then soft-rule cost, then harmonic cost.
+
+\section{Evaluation}
+\label{sec:eval}
+
+\subsection{Likelihood on held-out Bach}
+
+Table~\ref{tab:ppl} reports test-set perplexity, overall and on the \emph{free} voices of held-out WTC
+fugues (notes that are not part of a subject entry, i.e.\ what the system actually has to compose).
+Conditioning on the plan more than halves the beat-level perplexity of free voices; conditioning on
+the skeleton reduces sixteenth-note perplexity by 39\%.
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lcc}
+\toprule
+ & test (all) & WTC free voices \\
+\midrule
+Stage 2 pitch, with plan        & 2.74 & 3.18 \\
+Stage 2 pitch, without plan     & --   & 6.78 \\
+Stage 2 attribute, with plan    & 1.94 & 2.69 \\
+\midrule
+Stage 3, with skeleton          & 1.25 & 1.36 \\
+Stage 3, without skeleton       & 1.97 & 2.22 \\
+\bottomrule
+\end{tabular}
+\caption{Test perplexity. ``Without plan / skeleton'' evaluates the same model with the conditioning
+dropped, as during training.}
+\label{tab:ppl}
+\end{table}
+
+\subsection{Rule rates relative to Bach}
+
+We compose fugues on ten subjects from held-out pieces (five WTC fugues and five organ fugues, including
+BWV 533 and BWV 543), with two seeds and two samples each, giving 40 fugues per system. We compare
+the hierarchical generator with a \emph{single-stage} baseline from the same project: a Transformer that
+writes sixteenth notes directly, with the same form planner, harmony model, masks and selection, and
+preference tuning by DPO \citep{rafailov2023dpo}, but no skeleton. Every metric is computed by the same
+code on the generated music and on Bach's WTC fugues.
+
+\input{results_table}
+
+\subsection{Case study}
+\todo{One annotated excerpt: exposition with tonal answer, one episode showing a transformed cell in
+sequence, and the stretto. Figure from the piano-roll renderer.}
+
+\section{Limitations}
+
+\begin{itemize}
+  \item \textbf{No listening study yet.} All results here are symbolic. The system was tuned against a
+        single listener's judgements, so outside listeners are needed before any claim about perceived
+        quality. \todo{blind listening test vs.\ Bach and baseline}
+  \item \textbf{Constraints do a large share of the work.} Hard masks and repair guarantee the absence
+        of forbidden events by construction; zero forbidden breaks is a property of the decoder, not
+        evidence that the models learned the rule. \todo{ablation: masks off, planner off, skeleton off}
+  \item \textbf{Remaining gaps to Bach} (Table~\ref{tab:rules}): texture is thinner, free voices reuse
+        their own figures far less often, and the harmony carries less dominant tension.
+  \item \textbf{Hand calibration.} The form planner is a calibrated rule program, not a learned model;
+        learning it from data, and tuning the whole system from listener preferences, is future work.
+\end{itemize}
+
+\section{Conclusion}
+
+Separating the form of a fugue from its surface lets each part be handled by the tool that suits it: an
+explicit planner for an architecture that must be exact, learned models for counterpoint that must sound
+idiomatic, and masks for the few rules Bach almost never breaks. The resulting system writes complete
+fugues from a subject alone. Next steps are a blind listening study, ablations of each stage, and
+reinforcement learning from listener preferences on top of the current self-supervised models.
+
+\paragraph{Availability.} Code, trained models and audio examples:
+\url{https://github.com/estherc123/deep-fugue-generator}.
+
+\bibliographystyle{plainnat}
+\bibliography{refs}
+
+\end{document}

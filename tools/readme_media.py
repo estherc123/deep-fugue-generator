@@ -1,6 +1,7 @@
 """Render the README's showcase: a scrolling video with organ sound and a silent GIF per piece.
 
     PYTHONPATH=src .venv/bin/python tools/readme_media.py [slug ...]   # -> docs/media/
+    PYTHONPATH=src .venv/bin/python tools/readme_media.py --dir FUGUE_DIR --version 1 --qpm 96 --out DIR
 
 Reads composed fugues from data/review/ (not committed). Needs ffmpeg, numpy and Pillow.
 The audio is an additive pipe organ (principal chorus, one stop set per voice)
@@ -103,9 +104,11 @@ def synth(notes, nv, n_steps, spb, path):
     return lead, total / SR
 
 
-def render(slug):
-    folder, ver, title, sub, qpm = PIECES[slug]
-    d = SET / folder
+def render(slug, d=None, ver=None, title=None, sub=None, qpm=None, out=None, gif=True):
+    if d is None:
+        folder, ver, title, sub, qpm = PIECES[slug]
+        d = SET / folder
+    d, out = Path(d), Path(out or OUT)
     meta = json.loads((d / "meta.json").read_text())
     form = meta["form"]
     grid = np.load(d / f"generated_{ver}.npy")
@@ -153,8 +156,8 @@ def render(slug):
         hd.rounded_rectangle((x, 36, x + 14, 50), 3, fill=COLOURS[i])
         hd.text((x + 22, 34), name, font=font(15), fill=TEXT)
 
-    OUT.mkdir(parents=True, exist_ok=True)
-    mp4 = OUT / f"{slug}.mp4"
+    out.mkdir(parents=True, exist_ok=True)
+    mp4 = out / f"{slug}.mp4"
     p = subprocess.Popen(
         ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}",
          "-r", str(FPS), "-i", "-", "-i", str(tmp / "a.wav"), "-c:v", "libx264", "-crf", "26",
@@ -175,15 +178,30 @@ def render(slug):
     p.stdin.close()
     assert p.wait() == 0
 
+    if not gif:
+        return mp4
     # The GIF: 10 s ending once every voice has entered, so it shows voices joining.
     last = max(e["start"] for e in ents if e["section"] == "exposition")
     t0 = max(0, lead + last * spb - 4)
     subprocess.run(
         ["ffmpeg", "-y", "-loglevel", "error", "-ss", f"{t0:.2f}", "-t", "10", "-i", str(mp4), "-vf",
          "fps=15,scale=840:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=64:stats_mode=full[p];"
-         "[b][p]paletteuse=dither=none:diff_mode=rectangle", str(OUT / f"{slug}.gif")], check=True)
+         "[b][p]paletteuse=dither=none:diff_mode=rectangle", str(out / f"{slug}.gif")], check=True)
     print(slug, title, f"{nv} voices, {n // bar} bars, {dur:.0f} s", "audit", meta["audit"][ver - 1]["forbidden"])
 
 
-for s in sys.argv[1:] or PIECES:
-    render(s)
+if __name__ == "__main__":
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("slugs", nargs="*", help="README pieces to render (default: all)")
+    ap.add_argument("--dir", help="any composed fugue folder instead (needs meta.json with 'form')")
+    ap.add_argument("--version", type=int, default=1)
+    ap.add_argument("--slug"), ap.add_argument("--title"), ap.add_argument("--sub", default="")
+    ap.add_argument("--qpm", type=float, default=80, help="quarter notes per minute")
+    ap.add_argument("--out", help="output folder (default docs/media)")
+    a = ap.parse_args()
+    if a.dir:
+        render(a.slug or Path(a.dir).name, a.dir, a.version, a.title, a.sub, a.qpm, a.out, gif=False)
+    else:
+        for s in a.slugs or PIECES:
+            render(s)

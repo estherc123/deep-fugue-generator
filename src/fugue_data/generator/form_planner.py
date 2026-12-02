@@ -170,7 +170,8 @@ def _choose(rng, opts):
     return keys[int(rng.choice(len(keys), p=ps / ps.sum()))]
 
 
-def plan_form(subject, meter, mode, tonic, nv, rng, groups=None, paced=False) -> dict:
+def plan_form(subject, meter, mode, tonic, nv, rng, groups=None, paced=False,
+              varied_motives=False) -> dict:
     """paced: Bach's pacing (tools/metrics/pace.py on the WTC): a codetta of
     1-3 bars before the third entry in about 60% of expositions (the answer
     itself follows the subject at once), fewer key areas with longer episodes
@@ -222,7 +223,10 @@ def plan_form(subject, meter, mode, tonic, nv, rng, groups=None, paced=False) ->
 
     # ---- 2. middle-section keys and groups ------------------------------- #
     if groups is None:
-        groups = int(rng.choice([2, 2, 3] if paced else [2, 3, 3, 4]))
+        if varied_motives:
+            groups = int(rng.choice([3, 3, 4]))
+        else:
+            groups = int(rng.choice([2, 2, 3] if paced else [2, 3, 3, 4]))
     if mode == "minor":
         first = _choose(rng, [((3, False), 0.6), ((7, True), 0.2), ((5, True), 0.1), ((8, False), 0.1)])
         pool = [(3, False), (7, True), (5, True), (8, False), (10, False)]
@@ -349,11 +353,30 @@ def plan_form(subject, meter, mode, tonic, nv, rng, groups=None, paced=False) ->
         pedals.append({"start": max(end, n - coda_bars * bar), "end": n, "degree": 0})
     sections.append({"type": "coda", "start": end, "end": n})
     picardy = mode == "minor" and rng.random() < 0.85
-    countersubject = rng.random() < 0.65              # 31/48 WTC fugues have one (Prout)
+    countersubject = rng.random() < (0.90 if varied_motives else 0.65)  # 31/48 WTC fugues have one (Prout)
     cadences.append({"step": n - beat, "type": "final", "key": (0, mode == "minor"), "picardy": picardy})
 
     # sequences in episodes
     for sec in sections:
+        if varied_motives:
+            # Slightly more frequent sequences, balanced ascending & descending,
+            # including brisk 3-4 subpart sequences in 2+ bar episodes/codettas
+            nb = (sec["end"] - sec["start"]) // bar
+            if sec["type"] != "episode" or nb < 2:
+                continue
+            p_seq = 0.90 if nb >= 3 else 0.55
+            if rng.random() >= p_seq:
+                continue
+            if nb >= 3:
+                sec["sequence"] = _choose(rng, [
+                    ("fifths", 0.35), ("rising56", 0.30),
+                    ("falling63", 0.25), ("rising_steps", 0.10),
+                ])
+            else:
+                sec["sequence"] = _choose(rng, [
+                    ("falling63", 0.45), ("rising_steps", 0.35), ("fifths", 0.20),
+                ])
+            continue
         if paced:
             # Bach: melodic sequences in ~14% of the bars after the exposition
             # (vs 4% in v7); units of 1-2 beats or a bar, three statements
@@ -957,6 +980,13 @@ def realise_plan(form: dict, subject, rng, piece_id="planned") -> dict:
                 spans.append((a + j * bar, a + j * bar + bar // 2, d0, 0))
                 spans.append((a + j * bar + bar // 2, a + (j + 1) * bar, (d0 + 5) % 7, 1))
             step = 2
+        elif kind == "rising_steps":
+            # ascending diatonic 6-3 chain, a chord per beat (mirrors falling63 upward!)
+            spans = []
+            nb = (b - a) // beat
+            for j in range(nb):
+                spans.append((a + j * beat, a + (j + 1) * beat, (j + 1) % 7, 1))
+            step = 2
         else:                                               # falling 6-3 chain, a chord per beat
             spans = []
             nb = (b - a) // beat
@@ -988,8 +1018,13 @@ def realise_plan(form: dict, subject, rng, piece_id="planned") -> dict:
             for v in (active[0], active[-1]):
                 seq_list.append({"voice": v, "start": a, "unit": unit_steps, "statements": int(stm),
                                  "step": step})
-    states = harmony.plan_chords(U, [keys_abs[min(n - 1, u * unit)] for u in range(U)], fixed, allowed, rng,
-                                 weak_notes=weak, seventh_bonus=SEVENTH_BONUS if form.get("sevenths") else 0.0)
+    states = harmony.plan_chords(
+        U, [keys_abs[min(n - 1, u * unit)] for u in range(U)], fixed, allowed, rng,
+        weak_notes=weak, seventh_bonus=SEVENTH_BONUS if form.get("sevenths") else 0.0,
+        stay_bonus=1.0 if form.get("smooth_harmony") else 0.0,
+        per_bar_units=per_bar,
+        bass_smooth=1.0 if form.get("smooth_harmony") else 0.0,
+    )
     chord = np.ones(n, dtype=np.int16)
     bass = np.ones(n, dtype=np.int16)
     for u, st in enumerate(states):
@@ -1068,7 +1103,14 @@ def realise_plan(form: dict, subject, rng, piece_id="planned") -> dict:
         p["pnote"][q["start"] + 1:q["end"], v] = 1
         p["grid"][q["start"], v] = NOTE0 + m - MIDI_LO
         p["grid"][q["start"] + 1:q["end"], v] = STOI["HOLD"]
-    if form.get("episode_motives"):
+    if form.get("varied_motives"):
+        from .motives import plan_varied_episode_motives
+        plan_varied_episode_motives(
+            p, form, subject, key_rel, centres,
+            np.random.default_rng(1000033 * form["n_steps"] + 13 * tonic + nv),
+        )
+        ep_copies = []
+    elif form.get("episode_motives"):
         # its own generator, so plans without motives stay identical
         ep_copies = episode_motives(p, form, subject, key_rel, seq_list,
                                     np.random.default_rng(1000003 * form["n_steps"] + 7 * tonic + nv))
@@ -1266,14 +1308,20 @@ def _close_written_leaps(p, form, n, nv):
 
 
 def plan_piece(subject, meter, mode, tonic, nv, seed=0, piece_id="planned", groups=None,
-               motives=False, paced=False, sevenths=False):
+               motives=False, paced=False, sevenths=False, smooth_harmony=False,
+               varied_motives=False):
     """groups: number of middle-section entry groups (default 2-4; 6-8 gives a
     fugue at the scale of BWV 543). motives: episodes worked from subject
-    fragments (episode_motives)."""
+    fragments (episode_motives). varied_motives: Stage 1 motivic variation,
+    3-4-step sequence, and frequency-decay planner (motives.py)."""
     rng = np.random.default_rng(seed)
-    form = plan_form(subject, meter, mode, tonic, nv, rng, groups, paced=paced)
+    form = plan_form(subject, meter, mode, tonic, nv, rng, groups, paced=paced,
+                     varied_motives=varied_motives)
     form["episode_motives"] = motives
+    form["varied_motives"] = varied_motives
     form["sevenths"] = sevenths
+    if smooth_harmony:
+        form["smooth_harmony"] = True
     if paced:
         form = vet_strettos(form, subject)
     if motives and not paced:
@@ -1297,7 +1345,9 @@ def describe(form) -> str:
             if sec.get("codetta"):
                 line += " (codetta)"
             if sec.get("statements"):
-                line += f" x{sec['statements']} of {sec['unit_beats']:g} beats in {sec['sequenced_voices']} voices"
+                d_str = f" {sec['seq_dir']}" if sec.get("seq_dir") else ""
+                sv_str = f" in {sec['sequenced_voices']} voices" if sec.get("sequenced_voices") else ""
+                line += f" x{sec['statements']}{d_str} of {sec['unit_beats']:g} beats{sv_str}"
             if sec.get("motive"):
                 line += f", {sec['motive']} in v" + "/v".join(str(v + 1) for v in sec["motive_voices"])
             if sec.get("false_entry") is not None:

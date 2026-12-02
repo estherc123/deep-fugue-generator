@@ -1,0 +1,33 @@
+# Stage 2: Beat-Level Contrapuntal Skeleton Transformer
+# Trains on all ~900+ polyphonic Baroque pieces at beat resolution (Bass -> Soprano -> Inner).
+# ctx=2048 covers 98.5% of pieces completely in a single context window.
+seed: 0
+out: data/models/skeleton_v1.pt
+baroque: true
+labels: true
+plan_dropout: 0.15
+key_dropout: 0.20
+memory: 0.15
+memory_p: 0.5
+corpus_weight:
+  fugue: 2.0
+  chorale: 1.5
+  other: 1.0
+
+model:
+  d: 384
+  layers: 8
+  heads: 6
+  ctx: 2048
+  dropout: 0.25
+
+optim:
+  lr: 3.0e-4
+  weight_decay: 0.1
+  warmup: 300
+  batch: 16
+  max_steps: 15000
+
+log_every: 100
+eval_every: 400
+patience: 8

@@ -38,6 +38,19 @@ def _compact(score: dict) -> list[list]:
 
 
 def _desc(label: str, pid: str, meta: dict, plan_txt: str | None = None) -> str:
+    if meta.get("mode_hier") == "stage1_2_3":
+        form = (plan_txt or "").strip().replace("\n", "; ")
+        return (f"{label}. Hierarchical 3-stage pipeline from the subject of {pid} alone "
+                f"(Bach's own fugue is on top; held out from training). Stage 1 macro form: {form}. "
+                f"Stage 2 (beat-level skeleton transformer, Bass->Soprano->Inner, full-piece context) "
+                f"generated the contrapuntal skeleton; Stage 3 (anticipatory-interleaved 16th-note "
+                f"diminution transformer) elaborated [SKEL bar k]+[SKEL bar k+1] into 16th notes "
+                f"without spin/VL-12/sustain/complement logit patches.")
+    if meta.get("mode_hier") == "oracle":
+        return (f"{label}. Oracle skeleton test on held-out {pid}: Bach's own fugue is on top; "
+                f"below, Stage 3 (anticipatory-interleaved 16th-note diminution transformer) "
+                f"elaborates Bach's automatically extracted beat-level skeleton into 16th notes "
+                f"using only hard counterpoint safety masks.")
     if meta.get("plan_source") == "planner" and not meta.get("subject_from") and pid.startswith("orig"):
         form = (plan_txt or "").strip().replace("\n", "; ")
         return (f"{label}. An original subject (not from any Bach piece). Top: the plan's "
@@ -145,7 +158,7 @@ def build(sets: list[tuple[str, Path]], root: Path | None = None,
             items.append({
                 "key": key, "op": label, "title": f"{label} — generated version {k}",
                 "where": f"{label} · {d.name} · v{k}",
-                "piece": pid, "split": meta["split"], "corpus": corpus_name,
+                "piece": pid, "split": meta.get("split", "composed"), "corpus": corpus_name,
                 "meter": meter_tok.replace("METER_", "").replace("_", "/"),
                 "bars": int(round(length_q / bar_q)), "barQ": bar_q, "startBar": 1,
                 "lengthQ": length_q, "span": [meta["prompt_quarters"], length_q],

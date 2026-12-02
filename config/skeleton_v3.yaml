@@ -1,0 +1,36 @@
+# Stage 2 v3: Chord-Conditioned & Fugue-Weighted Beat-Level Skeleton Transformer
+# Conditions directly on Stage 1.5 (chord, next_chord, bass) so beat-level counterpoint,
+# suspensions, and staggered sustains strictly align with the subject-fitted harmony plan.
+# Lower chorale weight (0.6 vs fugue 2.5) reduces block-chord homorhythm natively.
+seed: 2
+out: data/models/skeleton_v3.pt
+baroque: true
+labels: true
+plan_dropout: 0.15
+chord_dropout: 0.10
+key_dropout: 0.05
+memory: 0.15
+memory_p: 0.5
+label_smoothing: 0.05
+corpus_weight:
+  fugue: 2.5
+  chorale: 0.6
+  other: 1.0
+
+model:
+  d: 320
+  layers: 6
+  heads: 5
+  ctx: 2048
+  dropout: 0.30
+
+optim:
+  lr: 3.0e-4
+  weight_decay: 0.20
+  warmup: 300
+  batch: 16
+  max_steps: 15000
+
+log_every: 100
+eval_every: 400
+patience: 8

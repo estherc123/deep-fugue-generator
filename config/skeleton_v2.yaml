@@ -1,0 +1,34 @@
+# Stage 2 v2: Better-regularized Beat-Level Contrapuntal Skeleton Transformer
+# Smaller capacity + stronger dropout/wd + label smoothing prevents memorizing the ~36 WTC
+# training fugues and improves generalization on held-out WTC free beats.
+seed: 1
+out: data/models/skeleton_v2.pt
+baroque: true
+labels: true
+plan_dropout: 0.25
+key_dropout: 0.05
+memory: 0.15
+memory_p: 0.5
+label_smoothing: 0.05
+corpus_weight:
+  fugue: 1.5
+  chorale: 1.2
+  other: 1.0
+
+model:
+  d: 320
+  layers: 6
+  heads: 5
+  ctx: 2048
+  dropout: 0.30
+
+optim:
+  lr: 3.0e-4
+  weight_decay: 0.20
+  warmup: 300
+  batch: 16
+  max_steps: 15000
+
+log_every: 100
+eval_every: 400
+patience: 8

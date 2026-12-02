@@ -150,7 +150,9 @@ SEVENTH_SHARE = {"dom7": 1.0, "hdim7": 0.6, "dim7": 0.8, "min7": 0.25, "maj7": 0
 
 def plan_chords(n_units: int, keys: list, fixed_notes: list, allowed: list | None,
                 rng: np.random.Generator, temperature: float = 1.0,
-                weak_notes: list | None = None, seventh_bonus: float = 0.0) -> list:
+                weak_notes: list | None = None, seventh_bonus: float = 0.0,
+                stay_bonus: float = 0.0, per_bar_units: int = 2,
+                bass_smooth: float = 0.0) -> list:
     """Sample one state per unit.
 
     keys[u] = (tonic_pc, minor); fixed_notes[u] = pitch classes the plan fixes
@@ -196,15 +198,44 @@ def plan_chords(n_units: int, keys: list, fixed_notes: list, allowed: list | Non
                 if st is not None and len(QUALS[st[1]]) == 4:
                     # mostly the dominant-function sevenths (V7, vii-half-dim / dim7)
                     emit[u, i] += seventh_bonus * SEVENTH_SHARE.get(st[1], 0.0)
+        if bass_smooth > 0:
+            # Gently favor first-inversion chords mid-phrase so the bass moves stepwise like Bach
+            for i, st in enumerate(STATES):
+                if st is not None and st[2] == 1:
+                    emit[u, i] += 0.35 * bass_smooth
         if allowed is not None and allowed[u] is not None:
             mask = np.full(S, -np.inf)
             mask[list(allowed[u])] = 0
             emit[u] += mask
+    # Precompute relative bass pitch class per state for stepwise bass-line smoothing
+    bass_rel = np.full(S, -1, dtype=np.int16)
+    is_root_pos = np.zeros(S, dtype=bool)
+    if bass_smooth > 0:
+        for i, st in enumerate(STATES):
+            if st is not None:
+                r, q, inv = st
+                bass_rel[i] = r if inv == 0 else (r + QUALS[q][1]) % 12
+                is_root_pos[i] = (inv == 0)
+        br_diff = np.abs(bass_rel[:, None] - bass_rel[None, :]) % 12
+        valid_b = (bass_rel[:, None] >= 0) & (bass_rel[None, :] >= 0)
+        bass_step_mat = np.zeros((S, S), dtype=np.float64)
+        bass_step_mat[valid_b & np.isin(br_diff, (1, 2, 10, 11))] += 0.9 * bass_smooth
+        bass_step_mat[valid_b & np.isin(br_diff, (5, 7)) & is_root_pos[:, None] & is_root_pos[None, :]] -= 0.45 * bass_smooth
+    else:
+        bass_step_mat = None
     # Transitions are relative to the local key; across a key change, map the
     # previous state into the new key's frame by its absolute root.
     def trans(u):
         kt, minor = keys[u]
         T = m["minor" if minor else "major"]["log_trans"] / temperature
+        if bass_step_mat is not None or (stay_bonus > 0 and per_bar_units > 1 and (u % per_bar_units != 0)):
+            T = T.copy()
+        if bass_step_mat is not None:
+            T += bass_step_mat
+        if stay_bonus > 0 and per_bar_units > 1 and (u % per_bar_units != 0) and (u == 0 or keys[u - 1][0] == kt):
+            # Gently prolong harmony on weak subdivisions inside a bar (smoother harmonic rhythm)
+            idx_d = np.arange(S)
+            T[idx_d, idx_d] += stay_bonus
         if u > 0 and keys[u - 1][0] != kt:
             shift = (keys[u - 1][0] - kt) % 12
             perm = np.arange(S)
