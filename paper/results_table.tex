@@ -1,0 +1,40 @@
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{lccc}
+\toprule
+Metric & Bach ref. & Single-stage (\texttt{v7t}) & Hierarchical (ours) \\
+\midrule
+\multicolumn{4}{l}{\textit{Counterpoint \& voice-leading rules (40 fugues; rates per 100 bars)}} \\
+Fugues with any forbidden break       & --            & 1 / 40        & 5 / 40 \\
+Strong-beat dissonance                & 30.6          & 12.7          & \textbf{34.8} \\
+Voice spacing $> 1$ octave            & 38.1          & 14.6          & \textbf{40.6} \\
+Cross-relations                       & 10.2          & 1.1           & \textbf{3.0} \\
+Two same-direction leaps              & 11.8          & 3.6           & 3.2 \\
+Outer hidden 5ths (3v / 4v)           & 5.1 / 3.6     & 0.2 / 0.2     & 0.1 / 0.1 \\
+Consecutive-beat 5ths (3v / 4v)       & 3.2 / 5.3     & \textbf{3.4 / 3.3} & 7.0 / 6.7 \\
+\midrule
+\multicolumn{4}{l}{\textit{Dissonance usage \& resolution}} \\
+Total dissonant time                  & 44.3\%        & 27.8\%        & \textbf{37.8\%} \\
+Harsh 2nd / 7th time                  & 8.9\%         & 8.0\%         & 3.8\% \\
+Beat semitone clashes                 & 7.0\%         & 4.7\%         & 1.4\% \\
+Resolved by step within a beat (3v / 4v) & 70\% / 74\% & 71\% / 69\%  & \textbf{80\% / 77\%} \\
+Leapt into on the beat (3v / 4v)      & 7.3\% / 4.6\% & 2.0\% / 2.6\% & 0.7\% / 0.6\% \\
+\midrule
+\multicolumn{4}{l}{\textit{Harmony \& tonal structure}} \\
+Chords in planned key                 & 84.6\%        & 91.8\%        & \textbf{87.4\%} \\
+Bass motion by 4th / 5th              & 23\%          & 26\%          & \textbf{23\%} \\
+Beats containing a tritone            & 21\%          & 9\%           & \textbf{12\%} \\
+Entry-onset dissonance                & --            & 3\%           & 4\% \\
+\midrule
+\multicolumn{4}{l}{\textit{Free-voice lines \& texture}} \\
+Stepwise melodic motion               & 71\%          & 65\%          & 80\% \\
+Rhythm changes (consecutive notes)    & 33\%          & \textbf{27\%} & 56\% \\
+1-beat figure recurrence (within 4 bars) & 27\%       & 28\%          & \textbf{27\%} \\
+Active voices/beat (0 / 1 / 2 / 3+)   & 19 / 23 / 39 / 18\% & 9 / 33 / 46 / 13\% & 11 / 30 / 38 / 21\% \\
+\bottomrule
+\end{tabular}
+\caption{Quantitative comparison across 40 composed fugues (10 held-out subjects $\times$ 2 seeds $\times$ 2 samples; 2{,}105 bars for the hierarchical model, 1{,}797 bars for the single-stage baseline \texttt{v7t}), measured by identical code against Bach's WTC fugues (and calibrated corpus rule rates over 134 Baroque fugues). Bold highlights the system closer to Bach's rate where a clear difference exists.}
+\label{tab:rules}
+\end{table}

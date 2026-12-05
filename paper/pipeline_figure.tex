@@ -1,0 +1,48 @@
+\begin{figure}[t]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+  font=\sffamily\footnotesize,
+  box/.style={draw, rounded corners=3pt, minimum height=1.35cm, text width=2.45cm, align=center, inner sep=4pt, line width=0.6pt},
+  io/.style={draw=black!60, fill=black!5, rounded corners=3pt, minimum height=1.15cm, text width=1.65cm, align=center, inner sep=4pt, line width=0.6pt},
+  rulebox/.style={box, draw=gray!70!black, fill=gray!10},
+  hmmbox/.style={box, draw=orange!65!black, fill=orange!10},
+  nnbox/.style={box, draw=blue!60!black, fill=blue!9},
+  decbox/.style={box, draw=teal!65!black, fill=teal!10},
+  arr/.style={-{Stealth[length=2.2mm]}, line width=0.7pt, draw=black!75},
+  darr/.style={-{Stealth[length=2mm]}, line width=0.6pt, densely dashed, draw=black!55},
+  node distance=0.42cm
+]
+  \node[io] (subj) {\textbf{Input}\\Subject\\{\scriptsize(meter, mode, tonic)}};
+  \node[rulebox, right=of subj] (s1) {\textbf{Stage 1}\\Form \& Motives\\{\scriptsize Calibrated rules;\\entries, keys, episodes}};
+  \node[hmmbox, right=of s1] (s15) {\textbf{Stage 1.5}\\Harmony HMM\\{\scriptsize 958 pieces, 217 states;\\chords \& bass inv.}};
+  \node[nnbox, right=of s15] (s2) {\textbf{Stage 2}\\Beat Skeleton\\{\scriptsize 8.6M Transformer\\Bass$\to$Sop$\to$Inner}};
+  \node[nnbox, right=of s2] (s3) {\textbf{Stage 3}\\16th Diminution\\{\scriptsize 33.6M Transformer\\$[\text{SKEL}_k][\text{SKEL}_{k+1}]$}};
+  \node[decbox, right=of s3] (dec) {\textbf{Decoding}\\Masks, Biases,\\Best-of-$8$ \& Repair};
+  \node[io, right=of dec] (out) {\textbf{Output}\\Complete\\Fugue};
+
+  \draw[arr] (subj) -- (s1);
+  \draw[arr] (s1) -- (s15);
+  \draw[arr] (s15) -- (s2);
+  \draw[arr] (s2) -- (s3);
+  \draw[arr] (s3) -- (dec);
+  \draw[arr] (dec) -- (out);
+
+  % Bottom conditioning rail: pinned entries & form plan -> Stage 2 & Stage 3
+  \draw[darr] (s1.south) -- ++(0,-0.42) -| (s2.south);
+  \draw[darr] (s1.south) -- ++(0,-0.42) -| (s3.south);
+  \node[font=\sffamily\scriptsize, text=black!65, anchor=north] at ($(s1.south)!0.5!(s3.south) + (0,-0.45)$)
+    {Pinned subject/answer/stretto/pedal notes, key areas, texture \& sequence plan};
+
+  % Legend
+  \node[anchor=west, font=\sffamily\scriptsize] at ($(subj.north west) + (0,0.36)$) {%
+    \tikz{\node[draw=gray!70!black,fill=gray!10,minimum size=0.22cm,inner sep=0pt]{};}\;Rule-based \quad
+    \tikz{\node[draw=orange!65!black,fill=orange!10,minimum size=0.22cm,inner sep=0pt]{};}\;Fitted HMM \quad
+    \tikz{\node[draw=blue!60!black,fill=blue!9,minimum size=0.22cm,inner sep=0pt]{};}\;Trained Transformer \quad
+    \tikz{\node[draw=teal!65!black,fill=teal!10,minimum size=0.22cm,inner sep=0pt]{};}\;Constrained decoding \& repair
+  };
+\end{tikzpicture}%
+}
+\caption{Overview of the four-stage hierarchical fugue generator. Stage~1 plans macro form and pins structural notes; Stage~1.5 samples beat-level harmony with a corpus-fitted HMM; Stage~2 generates a full-piece beat skeleton; Stage~3 elaborates each bar into sixteenth-note counterpoint conditioned on the current and next bar's skeleton, under hard contrapuntal masks, soft musical biases, bar-level best-of-$8$ selection, and post-hoc repair.}
+\label{fig:pipeline}
+\end{figure}

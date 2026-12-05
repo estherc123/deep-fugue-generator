@@ -1,0 +1,126 @@
+\begin{thebibliography}{18}
+\providecommand{\natexlab}[1]{#1}
+\providecommand{\url}[1]{\texttt{#1}}
+\expandafter\ifx\csname urlstyle\endcsname\relax
+  \providecommand{\doi}[1]{doi: #1}\else
+  \providecommand{\doi}{doi: \begingroup \urlstyle{rm}\Url}\fi
+
+\bibitem[{Algomus team}()]{algomus}
+{Algomus team}.
+\newblock Algomus fugue analysis reference annotations.
+\newblock \url{https://www.algomus.fr/fugues/}.
+
+\bibitem[Cope(1996)]{cope1996}
+David Cope.
+\newblock \emph{Experiments in Musical Intelligence}.
+\newblock A-R Editions, Madison, WI, 1996.
+
+\bibitem[Dai et~al.(2021)Dai, Jin, Gomes, and Dannenberg]{dai2021hierarchical}
+Shuqi Dai, Zeyu Jin, Celso Gomes, and Roger~B. Dannenberg.
+\newblock Controllable deep melody generation via hierarchical music structure
+  representation.
+\newblock In \emph{Proceedings of the 22nd International Society for Music
+  Information Retrieval Conference (ISMIR)}, 2021.
+
+\bibitem[Ebcio{\u{g}}lu(1988)]{ebcioglu1988}
+Kemal Ebcio{\u{g}}lu.
+\newblock An expert system for harmonizing four-part chorales.
+\newblock \emph{Computer Music Journal}, 12\penalty0 (3):\penalty0 43--51,
+  1988.
+
+\bibitem[Fux(1725)]{fux1725}
+Johann~Joseph Fux.
+\newblock \emph{Gradus ad Parnassum}.
+\newblock Vienna, 1725.
+
+\bibitem[Giraud et~al.(2015)Giraud, Groult, Leguy, and
+  Lev{\'e}]{giraud2015fugue}
+Mathieu Giraud, Richard Groult, Emmanuel Leguy, and Florence Lev{\'e}.
+\newblock Computational fugue analysis.
+\newblock \emph{Computer Music Journal}, 39\penalty0 (2):\penalty0 77--96,
+  2015.
+
+\bibitem[Hadjeres et~al.(2017)Hadjeres, Pachet, and
+  Nielsen]{hadjeres2017deepbach}
+Ga{\"e}tan Hadjeres, Fran{\c{c}}ois Pachet, and Frank Nielsen.
+\newblock {DeepBach}: a steerable model for {Bach} chorales generation.
+\newblock In \emph{Proceedings of the 34th International Conference on Machine
+  Learning (ICML)}, 2017.
+
+\bibitem[Herremans and Chew(2019)]{herremans2017morpheus}
+Dorien Herremans and Elaine Chew.
+\newblock {MorpheuS}: Generating structured music with constrained patterns and
+  tension.
+\newblock \emph{IEEE Transactions on Affective Computing}, 10\penalty0
+  (4):\penalty0 510--523, 2019.
+
+\bibitem[Ho and Salimans(2021)]{ho2021cfg}
+Jonathan Ho and Tim Salimans.
+\newblock Classifier-free diffusion guidance.
+\newblock In \emph{NeurIPS Workshop on Deep Generative Models and Downstream
+  Applications}, 2021.
+
+\bibitem[Huang et~al.(2017)Huang, Cooijmans, Roberts, Courville, and
+  Eck]{huang2017coconet}
+Cheng-Zhi~Anna Huang, Tim Cooijmans, Adam Roberts, Aaron Courville, and Douglas
+  Eck.
+\newblock Counterpoint by convolution.
+\newblock In \emph{Proceedings of the 18th International Society for Music
+  Information Retrieval Conference (ISMIR)}, 2017.
+
+\bibitem[Huang et~al.(2019)Huang, Vaswani, Uszkoreit, Simon, Hawthorne,
+  Shazeer, Dai, Hoffman, Dinculescu, and Eck]{huang2019musictransformer}
+Cheng-Zhi~Anna Huang, Ashish Vaswani, Jakob Uszkoreit, Ian Simon, Curtis
+  Hawthorne, Noam Shazeer, Andrew~M. Dai, Matthew~D. Hoffman, Monica
+  Dinculescu, and Douglas Eck.
+\newblock Music transformer: Generating music with long-term structure.
+\newblock In \emph{International Conference on Learning Representations
+  (ICLR)}, 2019.
+
+\bibitem[{Humdrum Tools}()]{humdrumwtc}
+{Humdrum Tools}.
+\newblock {Bach} well-tempered clavier in humdrum format.
+\newblock \url{https://github.com/humdrum-tools/bach-wtc}.
+
+\bibitem[Ju et~al.()]{bcfb}
+Yaolong Ju et~al.
+\newblock {Bach} chorales with figured bass ({BCFB}).
+\newblock \url{https://github.com/juyaolongpaul/Bach_chorale_FB}.
+\newblock CC BY 4.0.
+
+\bibitem[Liang et~al.(2017)Liang, Gotham, Johnson, and
+  Shotton]{liang2017bachbot}
+Feynman Liang, Mark Gotham, Matthew Johnson, and Jamie Shotton.
+\newblock Automatic stylistic composition of {Bach} chorales with deep {LSTM}.
+\newblock In \emph{Proceedings of the 18th International Society for Music
+  Information Retrieval Conference (ISMIR)}, 2017.
+
+\bibitem[Mann(1958)]{mann1958}
+Alfred Mann.
+\newblock \emph{The Study of Fugue}.
+\newblock Rutgers University Press, New Brunswick, NJ, 1958.
+
+\bibitem[Rafailov et~al.(2023)Rafailov, Sharma, Mitchell, Ermon, Manning, and
+  Finn]{rafailov2023dpo}
+Rafael Rafailov, Archit Sharma, Eric Mitchell, Stefano Ermon, Christopher~D.
+  Manning, and Chelsea Finn.
+\newblock Direct preference optimization: Your language model is secretly a
+  reward model.
+\newblock In \emph{Advances in Neural Information Processing Systems
+  (NeurIPS)}, 2023.
+
+\bibitem[Sapp(2005)]{sapp2005kernscores}
+Craig~Stuart Sapp.
+\newblock Online database of scores in the {Humdrum} file format.
+\newblock In \emph{Proceedings of the 6th International Conference on Music
+  Information Retrieval (ISMIR)}, 2005.
+
+\bibitem[Vaswani et~al.(2017)Vaswani, Shazeer, Parmar, Uszkoreit, Jones, Gomez,
+  Kaiser, and Polosukhin]{vaswani2017attention}
+Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit, Llion Jones,
+  Aidan~N. Gomez, {\L}ukasz Kaiser, and Illia Polosukhin.
+\newblock Attention is all you need.
+\newblock In \emph{Advances in Neural Information Processing Systems
+  (NeurIPS)}, 2017.
+
+\end{thebibliography}

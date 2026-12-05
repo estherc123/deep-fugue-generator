@@ -4,19 +4,18 @@
 \usepackage{lmodern}
 \usepackage{amsmath,amssymb}
 \usepackage{booktabs}
+\usepackage{multirow}
 \usepackage{graphicx}
 \usepackage{xcolor}
 \usepackage{tikz}
-\usetikzlibrary{positioning,arrows.meta}
+\usetikzlibrary{positioning,arrows.meta,calc}
 \usepackage[numbers,sort&compress]{natbib}
 \usepackage{hyperref}
 \hypersetup{colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black}
 
-\newcommand{\todo}[1]{\textcolor{red}{[TODO: #1]}}
-
 \title{Planned Form, Learned Counterpoint:\\
 Hierarchical Generation of Complete Baroque Fugues}
-\author{\todo{Author Name}\\Independent Researcher\\\texttt{\todo{email}}}
+\author{Yuchen Cai\\Independent Researcher\\\texttt{yuchencai762@gmail.com}}
 \date{}
 
 \begin{document}
@@ -36,9 +35,11 @@ harmony; an 8.6M-parameter Transformer writes a beat-level contrapuntal skeleton
 next bar of the skeleton. Decoding combines hard contrapuntal masks, soft musical biases and bar-level
 best-of-$K$ selection. Conditioning on the plan reduces the perplexity of free (non-subject) voices in
 held-out Bach fugues from 6.78 to 3.18 at the beat level, and conditioning on the skeleton reduces
-sixteenth-note perplexity from 2.22 to 1.36. On ten held-out subjects, generated fugues reproduce every
-planned entry exactly, break no forbidden rule, and are compared to Bach and to a single-stage baseline
-on rule rates measured identically on both. Code, models and audio examples are public.
+sixteenth-note perplexity from 2.22 to 1.36. On 40 fugues composed from ten held-out subjects, every
+planned entry is reproduced exactly. Measured by identical code on Bach and on both systems, the
+hierarchical generator uses dissonance at Bach's rate (where a single-stage baseline avoids it) and
+resolves it more consistently, and its harmony is closer to Bach's; the main remaining gaps are restless
+rhythm, busy texture, too little harmonic tension, and residual rule breaks in 5 of 40 pieces. Code, models and audio examples are public.
 \end{abstract}
 
 \section{Introduction}
@@ -114,24 +115,7 @@ on 108 Baroque training fugues.
 \section{Method}
 \label{sec:method}
 
-\begin{figure}[t]
-\centering
-\begin{tikzpicture}[node distance=4mm, every node/.style={font=\small},
-  box/.style={draw, rounded corners, align=center, minimum height=10mm, inner sep=3pt},
-  arr/.style={-{Stealth[length=2mm]}}]
-\node[box] (s) {Subject};
-\node[box, right=of s] (f) {Stage 1\\form \& motives\\{\scriptsize rules, calibrated}};
-\node[box, right=of f] (h) {Stage 1.5\\harmony\\{\scriptsize HMM}};
-\node[box, right=of h] (k) {Stage 2\\beat skeleton\\{\scriptsize 8.6M Transformer}};
-\node[box, right=of k] (d) {Stage 3\\16th diminution\\{\scriptsize 33.6M Transformer}};
-\node[box, below=6mm of d] (r) {best-of-8 per bar,\\repair, audit};
-\draw[arr] (s) -- (f); \draw[arr] (f) -- (h); \draw[arr] (h) -- (k); \draw[arr] (k) -- (d);
-\draw[arr] (d) -- (r);
-\end{tikzpicture}
-\caption{The generator. Stage 1 pins every subject entry, pedal tone and episode motive into the score
-grid; later stages fill in the remaining notes.}
-\label{fig:pipeline}
-\end{figure}
+\input{pipeline_figure}
 
 Figure~\ref{fig:pipeline} shows the pipeline. Its input is a subject (a melody with meter, mode and
 tonic), either taken from a held-out piece or supplied by the user; its output is a complete
@@ -159,8 +143,10 @@ measurements on the training fugues; it is not trained by gradient descent. It d
   \item \textbf{Texture:} which voice is the active partner of the subject, which voices sustain, and
         windows in which a countersubject should return.
 \end{itemize}
-All entries, pedal tones and episode motives are written into a grid of \emph{pinned} notes that the
-later stages must reproduce exactly.
+All subject, answer, inverted, stretto and false entries, pedal tones, and the lead cell of each
+episode's opening statement are written into a grid of \emph{pinned} notes (or soft motivic hints)
+that the later stages must reproduce; the remaining statements of each polyphonic sequence are generated
+by transposing all active voices of the first statement diatonically during Stages~2 and~3.
 
 \subsection{Stage 1.5: harmony}
 
@@ -176,44 +162,64 @@ term favours stepwise bass motion and first inversions over repeated root-positi
 
 The skeleton model writes one token per voice per beat for the entire piece: a pitch and an attribute in
 $\{$on-beat, held, off-beat$\} \times \{$sustaining, active$\}$. Voices are ordered bass, soprano, then
-inner voices within each beat, so that the outer-voice frame is decided first. Each position is
-conditioned on beat-aligned plan features (meter, mode, local key, chord, bass, cadence countdown, pedal,
-pinned notes). The model is a causal Transformer \citep{vaswani2017attention} with 8.58M parameters
-($d=320$, 6 layers, 5 heads, context 2048, which covers about 128 bars of four voices) that factorises
+inner voices within each beat, so that the outer-voice frame is decided first. Crucially, the model
+combines \emph{global retrospective visibility} with \emph{explicit forward lookahead}: its context window
+of 2048 tokens spans roughly 128 bars of four-voice music, giving every beat decision visibility into the
+entire previously generated skeleton and subject prefix, while beat-aligned plan embeddings provide both
+current state (meter, mode, local key, key area, chord, bass, pedal, voice role, pinned note/attribute,
+sequence marker) and explicit lookahead features (\texttt{next\_key} and \texttt{to\_key},
+\texttt{next\_area} and \texttt{to\_area}, \texttt{next\_chord}, cadence countdown \texttt{to\_cad} and
+target \texttt{cad\_key}, and next-entry countdown \texttt{to\_entry} and pitch class \texttt{epc}).
+The model is a causal Transformer \citep{vaswani2017attention} with 8.58M parameters
+($d=320$, 6 layers, 5 heads, context 2048) that factorises
 $P(\text{pitch}\mid h)\,P(\text{attr}\mid h,\text{pitch})$. Plan, chord and key features are dropped
 during training (with probability 0.15, 0.10 and 0.05) so that the model also learns an unconditional
 prior, and pieces are randomly transposed; fugues are up-weighted relative to chorales.
 
 At inference, hard masks enforce the keyboard compass, a maximum leap of an octave, no beat-to-beat
-parallel or hidden fifths and octaves, no doubled leading tone, no cross relations, and resolution of
-suspensions. Planned sequences are realised by diatonically transposing the first statement's skeleton.
+parallel or hidden fifths and octaves, no doubled leading tone, no cross relations, Stage~1.5 chord-tone
+adherence (permitting three-voice seventh chords and prepared mild suspensions), and resolution of
+suspensions. Planned polyphonic sequences are realised by diatonically transposing all active voices of
+the first statement's skeleton into statements 2--4.
 
 \subsection{Stage 3: sixteenth-note diminution}
 \label{sec:stage3}
 
 The diminution model turns the skeleton into the final surface: passing and neighbour tones,
-suspensions, figuration and rhythm. Its input interleaves
+suspensions, figuration and rhythm. Its causal window (context 3072) combines \emph{visibility into
+previously generated sixteenth-note music and recent bar skeletons} with \emph{two-bar anticipatory
+lookahead into the beat skeleton}:
 \[
-\texttt{[PREFIX, SUBJ]}\;\;\texttt{[SKEL}_k\texttt{]}\;\texttt{[SKEL}_{k+1}\texttt{]}\;\texttt{[MUSIC}_k\texttt{]}\;\;
-\texttt{[SKEL}_{k+1}\texttt{]}\;\texttt{[SKEL}_{k+2}\texttt{]}\;\texttt{[MUSIC}_{k+1}\texttt{]}\;\dots
+\texttt{[PREFIX, SUBJ]}\;\dots\;\texttt{[MUSIC}_{k-1}\texttt{]}\;\;\texttt{[SKEL}_k\texttt{]}\;\texttt{[SKEL}_{k+1}\texttt{]}\;\texttt{[MUSIC}_k\texttt{]}\;\dots
 \]
-so every sixteenth-note decision in bar $k$ sees both the skeleton of bar $k$ and the skeleton of the bar
-it is heading towards; each token embeds features of both itself and the next token, so the boundaries
-between skeleton and music segments are explicit. The model is a causal Transformer with 33.59M
+Within each window, the model always sees the opening subject prefix, as many complete preceding bars of
+previously generated sixteenth-note counterpoint as fit in context (plus the skeletons of the four most
+recent prior bars), and the full beat skeletons of \emph{both} the current bar $k$ and the upcoming bar
+$k+1$. Because every token embeds both its own coordinates (\texttt{cur\_feat}) and the next token's
+coordinates and forward-looking plan features (\texttt{next\_feat}: local and upcoming key,
+\texttt{to\_key}, \texttt{to\_cad}, \texttt{cad\_key}, pedal, role, pinned note, upcoming entry pitch
+class \texttt{epc}, and piece progress), passing tones, suspensions and cadence approaches naturally
+aim towards bar $k+1$ across barlines. The model is a causal Transformer with 33.59M
 parameters ($d=512$, 10 layers, 8 heads, context 3072). The skeleton is dropped with probability 0.08
 during training, which allows classifier-free guidance \citep{ho2021cfg} towards the skeleton at
 inference.
 
 \subsection{Decoding}
 
-Generation proceeds bar by bar with three layers of control.
+Generation proceeds bar by bar with three layers of control, plus explicit lookahead towards upcoming
+pinned entries.
 \textbf{Hard masks} remove tokens that would create forbidden events: parallel fifths and octaves, hidden
 fifths and octaves between the outer voices, voice crossing, augmented seconds, doubled leading tones,
-leaps onto dissonance, unresolved dissonance, bare two-voice dissonance on the beat, and pitches outside
-the compass.
+leaps onto dissonance, unresolved dissonance, parallel seconds/sevenths, bare two-voice dissonance on the
+beat, and pitches outside the compass; lookahead guards also constrain pitches approaching a pinned note
+within the next beat or step so free lines connect smoothly into incoming entries without oversized leaps
+or clashes.
 \textbf{Soft biases}, applied only within the unmasked set, pull towards the planned key and chord, the
-skeleton pitch at each beat onset, stepwise recovery after leaps, returning countersubject material,
-the planned texture, and reuse of the voice's own recent figures (\emph{Fortspinnung}).
+skeleton pitch at each beat onset (including three-voice seventh/tritone completion), stepwise recovery
+after leaps, returning countersubject material, the planned texture, and reuse of the voice's own recent
+figures (\emph{Fortspinnung}).
+For polyphonic sequences, the model generates the first statement's sixteenth-note counterpoint freely and
+transposes all active voices diatonically across subsequent statements inside the hard counterpoint masks.
 \textbf{Best-of-$K$ selection}: $K=8$ candidates are sampled for each bar and scored by rule penalties,
 exposed dissonance, skeleton adherence and log-probability; the best one is kept and all candidates
 continue from it.
@@ -228,7 +234,7 @@ rule break, minimising forbidden breaks, then soft-rule cost, then harmonic cost
 Table~\ref{tab:ppl} reports test-set perplexity, overall and on the \emph{free} voices of held-out WTC
 fugues (notes that are not part of a subject entry, i.e.\ what the system actually has to compose).
 Conditioning on the plan more than halves the beat-level perplexity of free voices; conditioning on
-the skeleton reduces sixteenth-note perplexity by 39\%.
+the skeleton reduces the sixteenth-note perplexity of free voices by 39\% (from 2.22 to 1.36).
 
 \begin{table}[h]
 \centering
@@ -254,27 +260,72 @@ dropped, as during training.}
 We compose fugues on ten subjects from held-out pieces (five WTC fugues and five organ fugues, including
 BWV 533 and BWV 543), with two seeds and two samples each, giving 40 fugues per system. We compare
 the hierarchical generator with a \emph{single-stage} baseline from the same project: a Transformer that
-writes sixteenth notes directly, with the same form planner, harmony model, masks and selection, and
-preference tuning by DPO \citep{rafailov2023dpo}, but no skeleton. Every metric is computed by the same
+writes sixteenth notes directly from the same form planner (without the motivic episode planner) and
+harmony model, with rule masks, best-of-8 bar selection and preference tuning by DPO
+\citep{rafailov2023dpo}, but no skeleton. Every metric is computed by the same
 code on the generated music and on Bach's WTC fugues.
 
 \input{results_table}
 
+Table~\ref{tab:rules} shows three patterns.
+\textbf{Dissonance is closer to Bach.} The single-stage model avoids rule breaks largely by avoiding
+dissonance: strong-beat dissonance falls to 12.7 per 100 bars against Bach's 30.6, and dissonant time to
+27.8\% against 44.3\%. The hierarchical model uses as much strong-beat dissonance as Bach (34.8) and
+resolves more of it by step (80/77\% against 70/74\%), because the skeleton places suspensions and
+appoggiaturas on the beat and the diminution stage resolves them.
+\textbf{Harmony moves towards Bach}: bass motion by fourth or fifth equals Bach's 23\%, and the share of
+chords in the planned key (87.4\%) is nearer Bach's 84.6\% than the baseline's over-diatonic 91.8\%.
+Figure recurrence in the free voices matches Bach in both systems (27--28\%). Free melodic motion
+overshoots in the other direction: 80\% stepwise against Bach's 71\% (baseline 65\%).
+\textbf{Some gaps widen.} Rhythm changes between consecutive notes almost twice as often as in Bach
+(56\% against 33\%); three or more voices are active in 21\% of beats against Bach's 18\%, and beats with
+no active voice are less frequent (11\% against 19\%), so the texture rests less often. Tritone sonorities remain at
+roughly half Bach's rate (12\% against 21\%), and fifths on consecutive beats occur at 7.0/6.7 per 100 bars, above Bach's
+3.2/5.3. Hidden fifths are near zero by design (a mask), far below Bach. Finally, the repair pass left
+forbidden breaks (two parallel octaves, four bass crossings, two oversized leaps) in 5 of the 40 fugues,
+against 1 of 40 for the baseline.
+
 \subsection{Case study}
-\todo{One annotated excerpt: exposition with tonal answer, one episode showing a transformed cell in
-sequence, and the stretto. Figure from the piano-roll renderer.}
+
+Figure~\ref{fig:casestudy} illustrates three excerpts from a generated 42-bar, three-voice fugue on the
+held-out subject of Bach's WTC~I No.~2 in C~minor (zero forbidden rule breaks across the complete piece).
+In panel~(a), the exposition opens with the subject in the alto (\texttt{v2}), answered tonally in the
+bass (\texttt{v3}, answering $\hat5\!\rightarrow\!\hat1$ with $\hat1\!\rightarrow\!\hat5$) against a
+newly generated alto countersubject, followed by a two-bar codetta and the soprano entry (\texttt{v1}) in
+full three-voice counterpoint. Panel~(b) shows the first episode modulating from C~minor (\texttt{i}) to
+E$\flat$~major (\texttt{III}): all three voices climb in lockstep through a four-statement rising 5--6
+polyphonic sequence (bars~9--12), cadence into \texttt{III} (bar~13), and arrive cleanly on an inverted
+bass entry at bar~14. Panel~(c) shows the climax stretto in A$\flat$~major (\texttt{VI}), where the
+soprano enters six beats after the alto a fourth higher while the bass supplies independent free
+counterpoint underneath.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{case_study.pdf}
+\caption{Annotated piano-roll excerpts from a generated 42-bar three-voice fugue on the held-out subject
+of Bach's WTC~I No.~2 in C~minor (zero forbidden breaks). Outlined notes are pinned by the form plan;
+unoutlined notes are generated by Stages~2--3. (a)~Exposition with tonal answer and codetta;
+(b)~three-voice rising 5--6 polyphonic sequence leading to an inverted entry in \texttt{III};
+(c)~stretto in \texttt{VI} (\texttt{v2} overlapped by \texttt{v1} at $+5$ semitones, $+6$ beats).}
+\label{fig:casestudy}
+\end{figure}
 
 \section{Limitations}
 
 \begin{itemize}
   \item \textbf{No listening study yet.} All results here are symbolic. The system was tuned against a
-        single listener's judgements, so outside listeners are needed before any claim about perceived
-        quality. \todo{blind listening test vs.\ Bach and baseline}
+        single listener's judgements, so a blind listening study against Bach and the baseline is needed
+        before making claims about perceived musical quality.
   \item \textbf{Constraints do a large share of the work.} Hard masks and repair guarantee the absence
-        of forbidden events by construction; zero forbidden breaks is a property of the decoder, not
-        evidence that the models learned the rule. \todo{ablation: masks off, planner off, skeleton off}
-  \item \textbf{Remaining gaps to Bach} (Table~\ref{tab:rules}): texture is thinner, free voices reuse
-        their own figures far less often, and the harmony carries less dominant tension.
+        of most forbidden events by construction; a low rate of forbidden breaks is largely a property of
+        the decoder, not evidence that the models learned every rule. Systematic ablations (removing
+        masks, planner conditioning, and the beat skeleton independently) are planned for a future
+        revision.
+  \item \textbf{Remaining gaps to Bach} (Table~\ref{tab:rules}): rhythm is restless, the texture is
+        busier and rarely rests, the harmony carries about half of Bach's tritone tension, beat-to-beat
+        fifths are too frequent, and repair does not yet remove every forbidden break.
+  \item \textbf{Metric coverage.} Bach's reference rates come mostly from the Well-Tempered Clavier,
+        while the evaluation subjects also include organ fugues; rates per piece type would be fairer.
   \item \textbf{Hand calibration.} The form planner is a calibrated rule program, not a learned model;
         learning it from data, and tuning the whole system from listener preferences, is future work.
 \end{itemize}
