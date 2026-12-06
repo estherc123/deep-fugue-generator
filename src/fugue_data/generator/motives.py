@@ -440,7 +440,15 @@ def plan_varied_episode_motives(p: dict, form: dict, subject, key_rel: list,
     for sec in episodes:
         a, b = sec["start"], sec["end"]
         ep_len = b - a
-        act = [v for v in range(nv) if v != sec.get("rest_voice") and first_in.get(v, n) < a]
+        # `rest_voice` only rests during the final 1 bar (or 2 bars if final episode);
+        # do NOT exclude it (especially the soprano!) from an earlier 3-bar sequence!
+        cad_reserve = bar if ep_len >= 3 * bar else (bar // 2)
+        work_end = b - cad_reserve
+        rest_start = max(a, b - (2 * bar if sec.get("final") else bar)) if sec.get("rest_voice") is not None else b
+        act = [
+            v for v in range(nv)
+            if first_in.get(v, n) < a and (v != sec.get("rest_voice") or (sec.get("locked_sequence") and a + 3 * bar <= rest_start))
+        ]
         if not act or ep_len < bar:
             continue
 
@@ -455,9 +463,6 @@ def plan_varied_episode_motives(p: dict, form: dict, subject, key_rel: list,
             lead, foll = fresh_pairs[int(rng.integers(len(fresh_pairs)))]
 
         kind = sec.get("sequence")
-        # Leave final bar (or half-bar for short codetta) for cadential approach
-        cad_reserve = bar if ep_len >= 3 * bar else (bar // 2)
-        work_end = b - cad_reserve
         work_len = work_end - a
 
         if kind and work_len >= 2 * beat:
@@ -489,7 +494,10 @@ def plan_varied_episode_motives(p: dict, form: dict, subject, key_rel: list,
                 deg_step = 1 if kind == "rising56" else -1
                 max_k = work_len // U
 
-            if max_k >= 4:
+            if sec.get("locked_sequence"):
+                # Match Stage 1.5's locked 3-bar sequential chord chain exactly!
+                k_stm = min(3, max(2, max_k))
+            elif max_k >= 4:
                 k_stm = 4 if rng.random() < 0.60 else 3
             elif max_k >= 3:
                 k_stm = 3
@@ -501,13 +509,17 @@ def plan_varied_episode_motives(p: dict, form: dict, subject, key_rel: list,
                 lead = act[0]
                 foll = act[1] if len(act) >= 2 else act[0]
             motif, origin = pick_next_motif(max_span=min(U, 2 * beat))
-            # Pin ONLY Statement 0 in the leader voice (and optional soft imitation in partner);
-            # Statements 1..k_stm-1 will be polyphonically copied across ALL active voices by Stages 2 & 3!
+            # On locked_sequence episodes, guide Statement 0 with SOFT hints (not hard pinned notes!)
+            # so Stage 2 & 3 generate Statement 0 100% onto Stage 1.5's sequential chord tones,
+            # ensuring Statements 1 & 2 transpose cleanly with ~90%+ chord adherence!
             wrote_lead0 = False
             if is_free(lead, a, motif.span):
                 fit0 = _fit_anchor_degree(motif, a, lead, centres[lead], p, key_rel, tonic, beat, n, nv)
                 if fit0 is not None:
-                    _write_pinned_motif(p, lead, a, motif, fit0[1], n)
+                    if sec.get("locked_sequence") or sec.get("codetta"):
+                        _add_soft_hints(soft_hints, lead, a, motif, fit0[1], n, weight=2.8)
+                    else:
+                        _write_pinned_motif(p, lead, a, motif, fit0[1], n)
                     wrote_lead0 = True
             imitate = wrote_lead0 and (lead != foll) and (motif.span <= max(beat, U // 2))
             if imitate:
@@ -515,10 +527,10 @@ def plan_varied_episode_motives(p: dict, form: dict, subject, key_rel: list,
                 if t_f + motif.span <= a + U and is_free(foll, t_f, motif.span):
                     fit_f = _fit_anchor_degree(motif, t_f, foll, centres[foll], p, key_rel, tonic, beat, n, nv)
                     if fit_f is not None:
-                        _add_soft_hints(soft_hints, foll, t_f, motif, fit_f[1], n, weight=4.0)
+                        _add_soft_hints(soft_hints, foll, t_f, motif, fit_f[1], n, weight=3.0 if sec.get("locked_sequence") else 4.0)
 
             if k_stm >= 2 and act:
-                liq_last = bool(k_stm >= 4 and rng.random() < 0.45)
+                liq_last = False if sec.get("locked_sequence") else bool(k_stm >= 4 and rng.random() < 0.45)
                 poly_sequences.append({
                     "start": int(a),
                     "unit": int(U),
@@ -598,7 +610,7 @@ def plan_varied_episode_motives(p: dict, form: dict, subject, key_rel: list,
         # Optional false entry (head or inverted head) late in the last bar before an entry!
         nxt = next((e for e in ents if e["start"] >= b and e["start"] - b < bar), None)
         head_m = next((m for m in pool if m.key == "head"), None)
-        if head_m and nxt is not None and ep_len >= 2 * bar and rng.random() < 0.40:
+        if head_m and nxt is not None and ep_len >= 2 * bar and rng.random() < 0.15:
             fe_m = vary_motif(head_m, "invert", beat) if rng.random() < 0.35 else head_m
             if fe_m is None:
                 fe_m = head_m

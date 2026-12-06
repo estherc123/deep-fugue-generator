@@ -65,6 +65,29 @@ def _short_window_stagnation(pitches: list[int]) -> tuple[int, int, int]:
     return aaa, abab, ababa
 
 
+def _zero_shift_periodic_loops(pitches: list[int], max_lag: int = 12) -> float:
+    """Detect zero-transposition periodic loops of lag k in 3..max_lag attacks
+    (catches A-B-C|A-B-C, B-A-G-A|B-A-G-A, and a-b-c-d-e-d-c-b|a-b-c-d-e-d-c-b)
+    while NEVER penalizing genuine transposed Baroque sequences (shift != 0)."""
+    n = len(pitches)
+    if n < 6:
+        return 0.0
+    pen = 0.0
+    for t in range(6, n + 1):
+        for k in range(3, min(max_lag, t // 2) + 1):
+            a = pitches[t - 2 * k : t - k]
+            b = pitches[t - k : t]
+            if len(set(b)) < 2:
+                continue
+            eq = sum(1 for x, y in zip(a, b) if x == y)
+            thr = k if k == 3 else int(np.ceil(0.80 * k))
+            if eq >= thr:
+                # Longer zero-shift loops (k>=4) are pure mechanical cycling; weight stronger
+                pen += 0.35 if k == 3 else 0.70
+                break
+    return pen
+
+
 # --------------------------------------------------------------------------- #
 # Stage 2: Beat-Level Skeleton Reward                                         #
 # --------------------------------------------------------------------------- #
@@ -297,15 +320,27 @@ def score_skeleton_rollout(
     r_harmony = (ch_rate - 0.7) * 2.0 + (tri_rate - 0.35) * 1.1 + (bs_rate - 0.5) * 0.5
     r_beat5 = max(-1.5, 0.4 - (beat5_cnt / nb) * 2.5)
 
-    # Short-window stagnation & abrupt 1-beat rest-hole check per voice on beat skeleton
+    # Short-window stagnation, zero-shift periodic loops, 2-bar box trapping, & 1-beat rest-holes
     sk_stag_pen = 0.0
     sk_runs_sum = 0
     sk_runs_cnt = 0
     for v in range(nv):
         vp = [int(midi[b, v]) for b in range(max(0, b0 - 1), b1) if midi[b, v] >= 0]
+        is_ped_v = (v == nv - 1) and (pedal_b is not None) and bool((pedal_b[b0:b1] == 2).any())
         if len(vp) >= 3:
             aaa, abab, ababa = _short_window_stagnation(vp)
-            sk_stag_pen += 0.25 * aaa + 0.55 * abab + 0.80 * ababa
+            sk_stag_pen += 0.25 * aaa + 0.65 * abab + 0.90 * ababa
+            if not is_ped_v:
+                sk_stag_pen += 0.45 * _zero_shift_periodic_loops(vp, max_lag=8)
+                # Penalize 2-bar beat-level pitch-box trapping (static range <= 3st or 0 center drift)
+                if len(vp) >= 6:
+                    mid = len(vp) // 2
+                    rng_vp = max(vp) - min(vp)
+                    drift_vp = abs(float(np.mean(vp[mid:])) - float(np.mean(vp[:mid])))
+                    if rng_vp <= 3:
+                        sk_stag_pen += 0.65
+                    elif drift_vp < 0.8 and len(set(vp)) <= 3:
+                        sk_stag_pen += 0.55
             v_ivs = [b_p - a_p for a_p, b_p in zip(vp, vp[1:]) if b_p != a_p]
             if v_ivs:
                 run = 1
@@ -514,6 +549,10 @@ def score_diminution_rollout(
     stag_aaa = 0
     stag_abab = 0
     stag_ababa = 0
+    loop_pen_tot = 0.0
+    stasis_cnt = 0
+    drift_good = 0
+    drift_pairs = 0
 
     _WEIRD_DURS = {5, 7, 9, 10, 11, 13, 14, 15}
     for v in range(nv):
@@ -535,11 +574,29 @@ def score_diminution_rollout(
             ns = [x for x in ns if not forced_mask[x[0], v]]
         if len(ns) < 3:
             continue
-        # Short-window stagnation on free pitch attacks (bans A-A-A & A-B-A-B-A, preserves A-B-C-B-A!)
-        aaa_v, abab_v, ababa_v = _short_window_stagnation([x[2] for x in ns])
+        # Short-window stagnation + zero-shift periodic loops (k=3..12, catches abcdedcb|abcdedcb!)
+        vp_free = [x[2] for x in ns]
+        aaa_v, abab_v, ababa_v = _short_window_stagnation(vp_free)
         stag_aaa += aaa_v
         stag_abab += abab_v
         stag_ababa += ababa_v
+        loop_pen_tot += _zero_shift_periodic_loops(vp_free, max_lag=12)
+        # Bar-to-bar pitch-band & center-of-mass stasis (v18b was 2.4x higher than real Bach!)
+        by_bar_v: dict[int, list[int]] = {}
+        for x in ns:
+            by_bar_v.setdefault((x[0] - s0) // max(1, bar_steps), []).append(x[2])
+        b_idxs = sorted(by_bar_v)
+        for bi_a, bi_b in zip(b_idxs, b_idxs[1:]):
+            if bi_b != bi_a + 1:
+                continue
+            pa, pb = by_bar_v[bi_a], by_bar_v[bi_b]
+            if len(pa) >= 2 and len(pb) >= 2:
+                drift_pairs += 1
+                d_mean = abs(float(np.mean(pb)) - float(np.mean(pa)))
+                if d_mean < 1.2 and abs(min(pb) - min(pa)) <= 1 and abs(max(pb) - max(pa)) <= 1:
+                    stasis_cnt += 1
+                elif 1.5 <= d_mean <= 6.5:
+                    drift_good += 1
         # Repeated pitches, abrupt voice disappearances/Swiss-cheese holes, & awkward leaps!
         for a, b_n in zip(ns, ns[1:]):
             gap = b_n[0] - (a[0] + a[1])
@@ -638,11 +695,18 @@ def score_diminution_rollout(
     step_r = iv_step / max(1, iv_tot)
     mean_run = runs_sum / max(1, runs_cnt) if runs_cnt > 0 else 1.5
     fig_r = fig_rec / max(1, fig_tot) if fig_tot > 0 else 0.0
-    stag_pen = min(2.2, (0.40 * stag_aaa + 0.65 * stag_abab + 1.0 * stag_ababa + 0.55 * exit_pen + 0.55 * leap_pen) / n_bars)
+    stag_pen = min(
+        2.5,
+        (0.40 * stag_aaa + 0.65 * stag_abab + 1.0 * stag_ababa
+         + 0.45 * loop_pen_tot + 0.70 * stasis_cnt
+         + 0.55 * exit_pen + 0.55 * leap_pen) / n_bars,
+    )
+    drift_bonus = 0.18 * (drift_good / max(1, drift_pairs)) if drift_pairs > 0 else 0.0
     r_flow = (
-        0.32 * (1.0 - 3.0 * abs(step_r - 0.74))
-        + 0.42 * max(-1.0, 1.0 - 1.2 * abs(mean_run - 1.98))
-        + 0.26 * min(1.0, fig_r / 0.27)
+        0.30 * (1.0 - 3.0 * abs(step_r - 0.74))
+        + 0.40 * max(-1.0, 1.0 - 1.2 * abs(mean_run - 1.98))
+        + 0.24 * min(1.0, fig_r / 0.27)
+        + drift_bonus
         - stag_pen
     )
 

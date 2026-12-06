@@ -199,8 +199,22 @@ def plan_form(subject, meter, mode, tonic, nv, rng, groups=None, paced=False,
     if order[-1] not in (0, nv - 1) and rng.random() < 0.88:     # last entry in an outer voice
         order = next((o for o in orders if o[-1] in (0, nv - 1)), order)
     t = s0
+    s_bars_exp = max(2, int(math.ceil(S / bar)))
     for k, v in enumerate(order):
-        if paced:
+        if varied_motives:
+            cod = 0
+            if k == 2:
+                # Always give 2-3 bars of Bach exposition codetta/development between Answer #2
+                # and Subject #3 (like WTC I #2 bars 5-6) modulating cleanly from V back to I!
+                cod = int(rng.choice([2, 3, 3] if s_bars_exp >= 4 else [2, 2, 3]))
+            elif k == 3 and rng.random() < 0.65:
+                cod = int(rng.choice([2, 2, 3] if s_bars_exp >= 4 else [1, 2]))
+            if cod:
+                t2 = next_slot(t, cod)
+                sections.append({"type": "episode", "start": t, "end": t2, "to_key": (0, mode == "minor"),
+                                 "rest_voice": None, "codetta": True})
+                t = t2
+        elif paced:
             cod = 0
             if k == 2 and rng.random() < 0.65:
                 cod = int(rng.choice([1, 2, 2, 3]))
@@ -251,8 +265,16 @@ def plan_form(subject, meter, mode, tonic, nv, rng, groups=None, paced=False,
     if counter:
         keys = [(0, mode == "minor")] + keys
     st_opts = stretto_options(subject, meter, tonic, mode)
+    st_head_len = None
+    if not st_opts and varied_motives and len(subject) >= 6:
+        # Fallback to Bach-style 60%-head stretto when the full subject admits no stretto (e.g. BWV 543)
+        n_hd = max(4, int(len(subject) * 0.6))
+        st_opts = stretto_options(subject[:n_hd], meter, tonic, mode)
+        if st_opts:
+            st_head_len = n_hd
     stretto_groups = set()
-    if st_opts and len(keys) >= 2 and rng.random() < 0.6:
+    p_stretto = 0.95 if varied_motives else 0.6
+    if st_opts and len(keys) >= 2 and rng.random() < p_stretto:
         G = len(keys)
         stretto_groups.add(G - 1 if G >= 3 else 1)
         if G >= 5:                        # long fugues: a first stretto near 0.4-0.6 too
@@ -260,9 +282,15 @@ def plan_form(subject, meter, mode, tonic, nv, rng, groups=None, paced=False,
     invert_first = rng.random() < 0.2
 
     last_voice = order[-1]
+    s_bars = max(2, int(math.ceil(S / bar)))
+    # Scale episode development length to subject length so every entry gets real breathing room!
+    # (e.g. 2-bar subject -> 4-6 bar episodes; 4-bar -> 5-7 bars; 5-bar BWV 543 -> 6-8 bars)
+    ep_min = max(4, int(math.ceil(1.25 * s_bars))) if varied_motives else 3
     for g, key in enumerate(keys):
         # episode before the group
-        if paced:
+        if varied_motives:
+            ep_bars = int(rng.choice([ep_min, ep_min, ep_min + 1, ep_min + 1, ep_min + 2]))
+        elif paced:
             ep_bars = int(rng.choice([3, 4, 4, 5, 5, 6])) if (g > 0 or rng.random() < 0.85) else 0
         else:
             ep_bars = int(rng.choice([2, 3, 3, 4, 4, 5, 6])) if (g > 0 or rng.random() < 0.6) else 0
@@ -300,18 +328,28 @@ def plan_form(subject, meter, mode, tonic, nv, rng, groups=None, paced=False,
             # the follower above the leader when the interval rises
             v2c = [v for v in v2c if (v < v1) == (iv > 0)] or v2c
             v2 = v2c[int(rng.integers(len(v2c)))]
-            grp.append({"voice": v2, "start": start + delay, "kind": "stretto", "key": key,
-                        "interval": iv, "section": f"group{g}", "leader": len(entries)})
+            st_entry = {"voice": v2, "start": start + delay, "kind": "stretto", "key": key,
+                        "interval": iv, "section": f"group{g}", "leader": len(entries)}
+            if st_head_len is not None:
+                st_entry["head_len"] = st_head_len
+            grp.append(st_entry)
             end = start + delay + S
-        elif rng.random() < (0.7 if paced else 0.4):
+        elif rng.random() < (0.30 if varied_motives else (0.7 if paced else 0.4)):
             v2c = [v for v in range(nv) if v != v1]
             v2 = v2c[int(rng.integers(len(v2c)))]
-            s2 = next_slot(start + S)
-            if paced and rng.random() < 0.5:
-                # stay in the key: a short episode between the two entries
-                s2 = next_slot(start + S, int(rng.choice([2, 3])))
+            if varied_motives:
+                # Always give at least 3+ bars of in-key development between paired middle entries
+                br_bars = max(3, int(math.ceil(0.8 * s_bars)))
+                s2 = next_slot(start + S, int(rng.choice([br_bars, br_bars + 1])))
                 sections.append({"type": "episode", "start": start + S, "end": s2, "to_key": key,
                                  "rest_voice": v2 if rng.random() < 0.7 else None, "in_key": True})
+            else:
+                s2 = next_slot(start + S)
+                if paced and rng.random() < 0.5:
+                    # stay in the key: a short episode between the two entries
+                    s2 = next_slot(start + S, int(rng.choice([2, 3])))
+                    sections.append({"type": "episode", "start": start + S, "end": s2, "to_key": key,
+                                     "rest_voice": v2 if rng.random() < 0.7 else None, "in_key": True})
             grp.append({"voice": v2, "start": s2, "kind": "answer", "key": key, "section": f"group{g}"})
             end = s2 + S
         else:
@@ -326,8 +364,9 @@ def plan_form(subject, meter, mode, tonic, nv, rng, groups=None, paced=False,
     fin_voice = _choose(rng, [(nv - 1, 0.45), (0, 0.45)] + [(v, 0.1 / max(1, nv - 2)) for v in range(1, nv - 1)])
     if fin_voice == last_voice:
         fin_voice = 0 if last_voice == nv - 1 else nv - 1
-    ep_bars = int(rng.choice([3, 4, 4, 5] if paced else [2, 3, 4]))
-    dom_pedal = rng.random() < 0.3 and fin_voice != nv - 1
+    ep_bars = int(rng.choice([max(4, ep_min - 1), ep_min, ep_min + 1] if varied_motives
+                             else ([3, 4, 4, 5] if paced else [2, 3, 4])))
+    dom_pedal = rng.random() < (0.75 if varied_motives else 0.3) and fin_voice != nv - 1
     start = next_slot(t, ep_bars)
     sections.append({"type": "episode", "start": t, "end": start, "to_key": (0, mode == "minor"),
                      "rest_voice": fin_voice, "final": True})
@@ -348,7 +387,7 @@ def plan_form(subject, meter, mode, tonic, nv, rng, groups=None, paced=False,
     neapolitan = mode == "minor" and rng.random() < 0.3
     coda_bars = int(rng.choice([2, 2, 3]))
     n = math.ceil((end + coda_bars * bar) / bar) * bar
-    tonic_pedal = rng.random() < 0.55
+    tonic_pedal = (rng.random() < (0.85 if varied_motives else 0.55)) or (varied_motives and not dom_pedal)
     if tonic_pedal:
         pedals.append({"start": max(end, n - coda_bars * bar), "end": n, "degree": 0})
     sections.append({"type": "coda", "start": end, "end": n})
@@ -356,22 +395,29 @@ def plan_form(subject, meter, mode, tonic, nv, rng, groups=None, paced=False,
     countersubject = rng.random() < (0.90 if varied_motives else 0.65)  # 31/48 WTC fugues have one (Prout)
     cadences.append({"step": n - beat, "type": "final", "key": (0, mode == "minor"), "picardy": picardy})
 
-    # sequences in episodes
+    # sequences in episodes (mark alternating 4+ bar non-final episodes as `locked_sequence`
+    # using clean 1-bar schemas — `fifths` (-1 deg/bar) or `rising56` (+1 deg/bar) — so
+    # --free-episode-harmony gets BOTH audible 3-bar Baroque sequences AND free neural episodes!)
+    seq_ep_cnt = 0
     for sec in sections:
         if varied_motives:
-            # Slightly more frequent sequences, balanced ascending & descending,
-            # including brisk 3-4 subpart sequences in 2+ bar episodes/codettas
             nb = (sec["end"] - sec["start"]) // bar
             if sec["type"] != "episode" or nb < 2:
                 continue
             p_seq = 0.90 if nb >= 3 else 0.55
             if rng.random() >= p_seq:
                 continue
-            if nb >= 3:
+            if nb >= 4 and not sec.get("final") and not sec.get("codetta") and (seq_ep_cnt % 2 == 0):
+                sec["sequence"] = _choose(rng, [("fifths", 0.55), ("rising56", 0.45)])
+                sec["locked_sequence"] = True
+                seq_ep_cnt += 1
+            elif nb >= 3:
                 sec["sequence"] = _choose(rng, [
-                    ("fifths", 0.35), ("rising56", 0.30),
-                    ("falling63", 0.25), ("rising_steps", 0.10),
+                    ("fifths", 0.40), ("rising56", 0.35),
+                    ("falling63", 0.15), ("rising_steps", 0.10),
                 ])
+                if not sec.get("final") and not sec.get("codetta"):
+                    seq_ep_cnt += 1
             else:
                 sec["sequence"] = _choose(rng, [
                     ("falling63", 0.45), ("rising_steps", 0.35), ("fifths", 0.20),
@@ -672,46 +718,51 @@ def vet_strettos(form: dict, subject, max_harsh: float = 0.10) -> dict:
     copy of the leader and as the in-key (diatonic) copy, at three octaves;
     the one with the fewest harsh clashes (minor 2nd / major 7th) over the
     overlap is kept if it breaks no forbidden rule and clashes at most
-    max_harsh of the time (Bach's whole-texture rate ~9%). Otherwise the
-    stretto is dropped. (II/1, I/2 v7w bar 18: a diatonic copy at the 5th
-    turned C-B-C-G-Ab into C-Bb-C-G-A and rubbed F# against G throughout.)"""
+    max_harsh of the time (Bach's whole-texture rate ~9%). If the initial
+    (delay, interval, voice) fails, other admissible stretto options and
+    follower voices that fit inside the group window are tried before dropping."""
     from .bach_rules import FORBIDDEN, check
     from .encode import MIDI_LO, NOTE0, STOI
     S = form["subject_steps"]
     s_on = subject[0][0]
     rel = [(int((o - s_on) * STEPS_PER_Q), int(d * STEPS_PER_Q)) for o, d, _ in subject]
     meter, tonic, mode = tuple(form["meter"]), form["tonic"], form["mode"]
+    nv = form["nv"]
     ents = form["entries"]
     drop = []
-    for k, e in enumerate(ents):
-        if e["kind"] != "stretto":
-            continue
-        L = ents[e["leader"]]
-        best = None
+
+    def _eval_stretto(k_idx: int, e_obj: dict, L_obj: dict):
+        best_loc = None
+        n_L = int(L_obj["head_len"]) if L_obj.get("head_len") else len(rel)
+        n_e = int(e_obj["head_len"]) if e_obj.get("head_len") else len(rel)
+        S_e = (rel[n_e - 1][0] + rel[n_e - 1][1]) if n_e < len(rel) else S
         for real in (True, False):
             for octv in (0, -1, 1):
-                e["real"], e["octave"] = real, octv
+                e_obj["real"], e_obj["octave"] = real, octv
                 P = entry_pitches(form, subject)
-                if abs(np.mean(P[k]) - CENTRES[form["nv"]][e["voice"]]) > 9:
+                if abs(np.mean(P[k_idx][:n_e]) - CENTRES[nv][e_obj["voice"]]) > 10:
                     continue
-                lo, hi = L["start"], e["start"] + S
+                lo, hi = L_obj["start"], max(L_obj["start"] + S, e_obj["start"] + S_e)
                 g = np.full((hi - lo, 2), STOI["REST"], dtype=np.int16)
-                upper, lower = ((L, P[e["leader"]]), (e, P[k])) if L["voice"] < e["voice"] else ((e, P[k]), (L, P[e["leader"]]))
-                for col, (x, pp) in enumerate((upper, lower)):
-                    for (s_, d_), m in zip(rel, pp):
+                if L_obj["voice"] < e_obj["voice"]:
+                    pair = ((L_obj, P[e_obj["leader"]], n_L), (e_obj, P[k_idx], n_e))
+                else:
+                    pair = ((e_obj, P[k_idx], n_e), (L_obj, P[e_obj["leader"]], n_L))
+                for col, (x, pp, nx) in enumerate(pair):
+                    for (s_, d_), m in zip(rel[:nx], pp[:nx]):
                         t = x["start"] - lo + s_
                         if 0 <= t < len(g):
                             g[t, col] = NOTE0 + m - MIDI_LO
                             g[t + 1:min(len(g), t + d_), col] = STOI["HOLD"]
-                st = e["start"] - lo
+                st = e_obj["start"] - lo
                 hits = check(g, meter=meter, tonic=tonic, mode=mode, start=st)
                 if any(h[0] in FORBIDDEN and h[0] not in ("final_cadence", "range") for h in hits):
                     continue
-                snd = {}
                 harsh = 0
                 cur = [None, None]
                 tot = 0
-                for t in range(len(g)):
+                ov_end = min(len(g), L_obj["start"] - lo + (rel[n_L - 1][0] + rel[n_L - 1][1]), e_obj["start"] - lo + S_e)
+                for t in range(ov_end):
                     for c_ in (0, 1):
                         x = int(g[t, c_])
                         if NOTE0 <= x < NOTE0 + 88:
@@ -723,9 +774,75 @@ def vet_strettos(form: dict, subject, max_harsh: float = 0.10) -> dict:
                         harsh += abs(cur[0] - cur[1]) % 12 in (1, 11)
                         if cur[0] < cur[1]:
                             harsh += 100                     # crossing: reject
+                if tot == 0:
+                    continue
                 share = harsh / max(1, tot)
-                if best is None or share < best[0]:
-                    best = (share, real, octv)
+                if best_loc is None or share < best_loc[0]:
+                    best_loc = (share, real, octv)
+        return best_loc
+
+    # Pre-compute fallback options (full subject first, then 60%-head)
+    all_full_opts = list(form.get("stretto_options") or [])
+    n_hd_fb = max(4, int(len(subject) * 0.6)) if len(subject) >= 6 else None
+    all_head_opts = None  # lazily computed only if full options fail
+
+    for k, e in enumerate(ents):
+        if e["kind"] != "stretto":
+            continue
+        L = ents[e["leader"]]
+        # Find the maximum end step allowed before the next section starts
+        next_starts = [s["start"] for s in form["sections"] if s["start"] > L["start"] + 1]
+        max_end = min(next_starts) if next_starts else form["n_steps"]
+        orig = dict(e)
+        best = _eval_stretto(k, e, L)
+        if best is None or best[0] > max_harsh:
+            # Try all other admissible (delay, iv, follower_voice) options!
+            best_cand = None  # (share, delay, iv, v2, real, octv, head_len)
+            cand_sets = [(all_full_opts, None)]
+            if form.get("varied_motives") and n_hd_fb is not None:
+                if all_head_opts is None:
+                    all_head_opts = stretto_options(subject[:n_hd_fb], meter, tonic, mode)
+                cand_sets.append((all_head_opts, n_hd_fb))
+            for opts_list, hlen in cand_sets:
+                S_eff = (rel[hlen - 1][0] + rel[hlen - 1][1]) if hlen else S
+                for delay, iv in opts_list:
+                    if L["start"] + delay + S_eff > max_end:
+                        continue
+                    v2_list = [v for v in range(nv) if v != L["voice"]]
+                    v2_pref = [v for v in v2_list if (v < L["voice"]) == (iv > 0)]
+                    for v2 in (v2_pref + [v for v in v2_list if v not in v2_pref]):
+                        e["voice"] = v2
+                        e["start"] = L["start"] + delay
+                        e["interval"] = iv
+                        if hlen:
+                            e["head_len"] = hlen
+                        else:
+                            e.pop("head_len", None)
+                        res = _eval_stretto(k, e, L)
+                        if res is not None and res[0] <= max_harsh:
+                            if best_cand is None or res[0] < best_cand[0]:
+                                best_cand = (res[0], delay, iv, v2, res[1], res[2], hlen)
+                if best_cand is not None:
+                    break
+            if best_cand is not None:
+                share, delay, iv, v2, real, octv, hlen = best_cand
+                e["voice"], e["start"], e["interval"] = v2, L["start"] + delay, iv
+                e["real"], e["octave"] = real, octv
+                e["harsh_overlap"] = round(share, 3)
+                if hlen:
+                    e["head_len"] = hlen
+                else:
+                    e.pop("head_len", None)
+                # Keep enclosing entries section end in sync
+                S_eff = (rel[hlen - 1][0] + rel[hlen - 1][1]) if hlen else S
+                for sec in form["sections"]:
+                    if sec["type"] == "entries" and sec["start"] == L["start"]:
+                        sec["end"] = max(sec["end"], L["start"] + delay + S_eff)
+                best = (share, real, octv)
+            else:
+                # Restore original before dropping
+                e.clear()
+                e.update(orig)
         if best is None or best[0] > max_harsh:
             drop.append(k)
             e.pop("real", None)
@@ -826,7 +943,8 @@ def realise_plan(form: dict, subject, rng, piece_id="planned") -> dict:
         pitches = all_pitches[k]
         voices_pitch_cache[k] = pitches
         shift = Fraction(e["start"], STEPS_PER_Q) - s_on
-        for (o, d, _), m in zip(subject, pitches):
+        n_lim = int(e["head_len"]) if e.get("head_len") else len(subject)
+        for (o, d, _), m in zip(subject[:n_lim], pitches[:n_lim]):
             voices[e["voice"]].append({"onset_q": str(o + shift), "duration_q": str(d), "midi": int(m),
                                        "tie": None, "grace": False})
             entry_notes.append((int((o + shift) * STEPS_PER_Q), int(m)))
@@ -875,10 +993,10 @@ def realise_plan(form: dict, subject, rng, piece_id="planned") -> dict:
                 key_rel[s] = sec["key"]
         elif sec["type"] == "episode":
             prev = key_rel[sec["start"] - 1] if sec["start"] > 0 else (0, mode == "minor")
-            # a rigid formulaic sequence pivots to the next key from its start;
-            # a free (or neural-harmonized!) episode stays in `prev` for the first half
-            # so Stage 1.5 builds up a genuine Bach modulation across the middle!
-            use_gradual = (not sec.get("sequence")) or bool(form.get("free_episode_harmony"))
+            # A locked sequential episode pivots cleanly to `to_key` from its start so
+            # both its chords and polyphonic sequence transpose together in lockstep;
+            # free neural episodes stay in `prev` for the first half and modulate smoothly!
+            use_gradual = (not sec.get("sequence")) or (bool(form.get("free_episode_harmony")) and not bool(sec.get("locked_sequence")))
             mid = sec["start"] + (sec["end"] - sec["start"]) // 2 if use_gradual else sec["start"]
             # Snap modulation point cleanly to a barline when possible
             if use_gradual and bar > 0:
@@ -966,17 +1084,16 @@ def realise_plan(form: dict, subject, rng, piece_id="planned") -> dict:
             continue
         sc = MINOR if sec["to_key"][1] else MAJOR
         n_bars = (b - a) // bar
+        if sec.get("locked_sequence"):
+            # Lock exactly 3 bars (Statements 0, 1, 2) to the sequential chord chain,
+            # leaving the remaining bars of the episode for free neural Bach development & cadence!
+            n_bars = min(3, n_bars)
+            b = a + n_bars * bar
         if kind == "fifths":
-            # two chords per bar, roots falling by diatonic fifths, landing on ii-V
-            chain = []
-            deg = 1                                         # ends on ii before the cadence bar
-            for j in range(2 * n_bars):
-                chain.append(deg)
-                deg = (deg + 3) % 7
-            chain = chain[::-1]
-            # rebuild so the last chord is ii and each step down a fifth
+            # two chords per bar, roots falling by diatonic fifths, landing on ii-V;
+            # alternate root position & first inversion (Bach's classic smooth 5ths bass: I->IV6->vii°->iii6...)
             chain = [(1 + 4 * (2 * n_bars - 1 - j)) % 7 for j in range(2 * n_bars)]
-            spans = [(a + j * (bar // 2), a + (j + 1) * (bar // 2), chain[j], 0) for j in range(2 * n_bars)]
+            spans = [(a + j * (bar // 2), a + (j + 1) * (bar // 2), chain[j], j % 2) for j in range(2 * n_bars)]
             step = -2
         elif kind == "rising56":
             spans = []
@@ -998,17 +1115,18 @@ def realise_plan(form: dict, subject, rng, piece_id="planned") -> dict:
             for j in range(nb):
                 spans.append((a + j * beat, a + (j + 1) * beat, (4 - j) % 7, 1))
             step = -2
-        if not form.get("free_episode_harmony"):
+        if (not form.get("free_episode_harmony")) or bool(sec.get("locked_sequence")):
             for s_a, s_b, deg, inv in spans:
                 r = sc[deg] if deg < len(sc) else sc[deg % 7]
                 third = (sc[(deg + 2) % 7] - r) % 12
                 fifth = (sc[(deg + 4) % 7] - r) % 12
                 q = "maj" if third == 4 and fifth == 7 else "min" if third == 3 and fifth == 7 else \
                     "dim" if third == 3 and fifth == 6 else "aug"
-                if form.get("sevenths") and kind == "fifths":
-                    # a chain of diatonic sevenths (each 7th prepared, resolving down)
+                if form.get("sevenths") and kind == "fifths" and not sec.get("locked_sequence"):
+                    # Clean triads/6th chords on locked_sequence fifths (avoid muddy maj7 -> maj7 chains!);
+                    # reserve diatonic 7ths for non-locked sequences or true prepared suspensions!
                     sev = (sc[(deg + 6) % 7] - r) % 12
-                    q = {("maj", 11): "maj7", ("maj", 10): "dom7", ("min", 10): "min7",
+                    q = {("maj", 10): "dom7", ("min", 10): "min7",
                          ("dim", 10): "hdim7", ("dim", 9): "dim7"}.get((q, sev), q)
                 for u in range(s_a // unit, min(U, max(s_a // unit + 1, s_b // unit))):
                     # the chain is in the target key; chord states are relative to
@@ -1224,52 +1342,49 @@ def realise_plan(form: dict, subject, rng, piece_id="planned") -> dict:
     top_entries = [m for k, e in enumerate(form["entries"]) if e["voice"] == 0
                    for m in voices_pitch_cache[k]]
     base = max(top_entries) if top_entries else centres[0] + 5
-    peak = min(86, max(base + 2, centres[0] + 9))
+    peak = min(79 if form.get("varied_motives") else 86, max(base + 1, centres[0] + 7))
     ceil = np.zeros(n, dtype=np.int16)
     for s_ in range(n):
         if s_ <= peak_at:
             ceil[s_] = int(round(base - 2 + (peak - base + 2) * (s_ / peak_at) ** 1.5))
         else:
             ceil[s_] = int(round(peak - 4 * (s_ - peak_at) / max(1, n - peak_at)))
-    # write the climax note in: the soft pull reached the planned peak in only
-    # 5 of 40 compositions. A chord tone of the planned harmony at or just under
-    # the peak, on a beat where the soprano is free, held for a beat.
-    from .labels import QUALS
-    from .encode import MIDI_LO as _LO, NOTE0 as _N0, STOI as _ST
+    # In hierarchical GRPO mode (`varied_motives`), do NOT hard-pin an isolated climax note
+    # into p["pnote"] (a hard pin at B5/D6 forces an artificial 18-semitone soprano vault!).
     placed = None
-    for off in sorted(range(-2 * bar, 2 * bar + 1, beat), key=abs):
-        t = peak_at + off
-        t -= t % beat
-        if t < form["entries"][0]["start"] + form["subject_steps"] or t + beat > n - bar:
-            continue
-        if (p["pnote"][max(0, t - beat):t + 2 * beat, 0] > 0).any() or (p["active"][t:t + beat, 0] != 2).all():
-            continue
-        if any(q["voice"] == 0 and q["start"] <= t < q["start"] + q["length"] for q in copies):
-            continue
-        code = int(p["chord"][t])
-        if code < 2:
-            continue
-        qi, r = divmod(code - 2, 12)
-        pcs = {(tonic + r + x) % 12 for x in QUALS[QUAL_NAMES[qi]]}
-        if form.get("paced"):
-            # a stable note: root, third or fifth of a major / minor chord (the
-            # 7th of the vii-dim7 before the last entry made a leap onto Ab
-            # over A in II/1, v7k bar 34)
-            if QUAL_NAMES[qi] in ("dim", "aug", "dim7", "hdim7"):
+    if not form.get("varied_motives"):
+        from .labels import QUALS
+        from .encode import MIDI_LO as _LO, NOTE0 as _N0, STOI as _ST
+        for off in sorted(range(-2 * bar, 2 * bar + 1, beat), key=abs):
+            t = peak_at + off
+            t -= t % beat
+            if t < form["entries"][0]["start"] + form["subject_steps"] or t + beat > n - bar:
                 continue
-            pcs = {(tonic + r + x) % 12 for x in QUALS[QUAL_NAMES[qi]][:3]}
-            kd, kmin = key_rel[t]                         # and in the key (no borrowed b6)
-            pcs &= {(tonic + kd + x) % 12 for x in (MINOR if kmin else MAJOR)}
-        cands = [m for m in range(peak - 3, peak + 1) if m % 12 in pcs]
-        if not cands:
-            continue
-        m = max(cands)
-        p["pnote"][t, 0] = 2 + m - _LO
-        p["pnote"][t + 1:t + beat, 0] = 1
-        p["grid"][t, 0] = _N0 + m - _LO
-        p["grid"][t + 1:t + beat, 0] = _ST["HOLD"]
-        placed = (t, m)
-        break
+            if (p["pnote"][max(0, t - beat):t + 2 * beat, 0] > 0).any() or (p["active"][t:t + beat, 0] != 2).all():
+                continue
+            if any(q["voice"] == 0 and q["start"] <= t < q["start"] + q["length"] for q in copies):
+                continue
+            code = int(p["chord"][t])
+            if code < 2:
+                continue
+            qi, r = divmod(code - 2, 12)
+            pcs = {(tonic + r + x) % 12 for x in QUALS[QUAL_NAMES[qi]]}
+            if form.get("paced"):
+                if QUAL_NAMES[qi] in ("dim", "aug", "dim7", "hdim7"):
+                    continue
+                pcs = {(tonic + r + x) % 12 for x in QUALS[QUAL_NAMES[qi]][:3]}
+                kd, kmin = key_rel[t]
+                pcs &= {(tonic + kd + x) % 12 for x in (MINOR if kmin else MAJOR)}
+            cands = [m for m in range(peak - 3, peak + 1) if m % 12 in pcs]
+            if not cands:
+                continue
+            m = max(cands)
+            p["pnote"][t, 0] = 2 + m - _LO
+            p["pnote"][t + 1:t + beat, 0] = 1
+            p["grid"][t, 0] = _N0 + m - _LO
+            p["grid"][t + 1:t + beat, 0] = _ST["HOLD"]
+            placed = (t, m)
+            break
     p["climax"] = {"step": placed[0] if placed else peak_at, "peak": int(placed[1] if placed else peak),
                    "ceiling": ceil, "written": placed is not None}
     if form.get("paced"):

@@ -30,6 +30,7 @@ import torch
 from .encode import (MIDI_HI, MIDI_LO, NOTE0, SEG, STOI, VOCAB, prefix_tokens)
 from .labels import QUAL_NAMES, QUALS
 from .model_diminution import CUR_FEATURES, NEXT_FEATURES, SEG_SKEL
+from .rewards_hier import _zero_shift_periodic_loops
 from .rules_select import bar_score_v2, piece_meta_v2
 from .sample import (ParallelMask, _diatonic, _in_scale, chord_bias_table, key_bias_table,
                      out_of_key_table, plan_tokens)
@@ -280,17 +281,27 @@ def _phrase_skeleton_score(skel_tok: np.ndarray, skel_attr: np.ndarray,
                 rest_run = 0
                 had_sound = True
         pitches = [m[bi, v] for bi in range(len(m)) if m[bi, v] >= 0]
-        if len(pitches) >= 3 and v in ({0, nv - 1} if nv >= 2 else {0}):
-            # Penalize A-B-A zig-zag oscillation in outer voices
-            for j in range(len(pitches) - 2):
-                if pitches[j] == pitches[j + 2] and pitches[j] != pitches[j + 1]:
-                    cost += 1.2
-            # Reward smooth unidirectional motion (2+ steps same direction)
-            for j in range(len(pitches) - 2):
-                d1 = pitches[j + 1] - pitches[j]
-                d2 = pitches[j + 2] - pitches[j + 1]
-                if d1 != 0 and d2 != 0 and (d1 > 0) == (d2 > 0) and abs(d1) <= 4 and abs(d2) <= 4:
-                    cost -= 0.5
+        is_ped_v_ph = (v == nv - 1) and (pedal_b is not None) and bool((pedal_b[w0:b1] == 2).any())
+        if len(pitches) >= 3:
+            if v in ({0, nv - 1} if nv >= 2 else {0}):
+                # Penalize A-B-A zig-zag oscillation in outer voices
+                for j in range(len(pitches) - 2):
+                    if pitches[j] == pitches[j + 2] and pitches[j] != pitches[j + 1]:
+                        cost += 1.2
+                # Reward smooth unidirectional motion (2+ steps same direction)
+                for j in range(len(pitches) - 2):
+                    d1 = pitches[j + 1] - pitches[j]
+                    d2 = pitches[j + 2] - pitches[j + 1]
+                    if d1 != 0 and d2 != 0 and (d1 > 0) == (d2 > 0) and abs(d1) <= 4 and abs(d2) <= 4:
+                        cost -= 0.5
+            # Penalize A-B-A-B beat-level ping-pong & 2-bar pitch-box trapping in ALL non-pedal voices!
+            if not is_ped_v_ph:
+                for j in range(len(pitches) - 3):
+                    if pitches[j] == pitches[j + 2] and pitches[j + 1] == pitches[j + 3] and pitches[j] != pitches[j + 1]:
+                        cost += 3.2
+                cost += 1.8 * _zero_shift_periodic_loops(pitches, max_lag=6)
+                if len(pitches) >= 4 and (max(pitches) - min(pitches)) <= 3:
+                    cost += 2.2
         # Stepwise smoothness + Bach ML-1/ML-2/ML-3 across beat transitions
         is_bass_v = (v == nv - 1 and nv >= 2)
         for bi in range(max(1, off), len(m)):
@@ -388,11 +399,16 @@ def generate_skeleton(
                 forced_tok[b, v] = NOTE0 + int(bd["pnote_b"][b, v]) - 2
                 forced_attr[b, v] = int(bd["pattr_b"][b, v])
     # Exposition silence before a voice's first entry
+    first_in: dict[int, int] = {}
+    first_in_end: dict[int, int] = {}
     if p.get("form") and p["form"].get("entries"):
-        first_in = {}
+        S_exp = int(p["form"].get("subject_steps", 0))
         for e in p["form"]["entries"]:
             v = int(e["voice"])
-            first_in[v] = min(first_in.get(v, p["n_steps"]), int(e["start"]))
+            st_e = int(e["start"])
+            if v not in first_in or st_e < first_in[v]:
+                first_in[v] = st_e
+                first_in_end[v] = st_e + S_exp
         for v, s_in in first_in.items():
             for b in range(B):
                 if int(bd["ends"][b]) <= s_in and forced_tok[b, v] < 0:
@@ -486,17 +502,31 @@ def generate_skeleton(
                 beat_hints[(bi_h, int(h["voice"]))] = (int(h["midi"]), float(h.get("weight", 2.5)))
 
     # Optional polyphonic sequence map for Stage 2: (b, v) -> (src_b, deg_shift)
-    # Disabled when Stage 1.5 generates free episode harmony (otherwise blind transposition
-    # stamps old pitches onto Stage 1.5's new chord progression!).
+    # When Stage 1.5 generates free episode harmony, only run polyphonic sequence copying
+    # inside `locked_sequence` episodes (whose chords & voices transpose together in lockstep!).
+    locked_seq_ranges = [
+        (int(sec["start"]), int(sec["end"]))
+        for sec in (p.get("form", {}).get("sections") or [])
+        if sec.get("locked_sequence")
+    ]
+    free_ep_harm = bool(p.get("form", {}).get("free_episode_harmony"))
     skel_seq_at: dict[tuple[int, int], tuple[int, int]] = {}
-    if p.get("poly_sequences") and not p.get("form", {}).get("free_episode_harmony"):
+    desc_seq_stmt0_b: set[int] = set()
+    if p.get("poly_sequences"):
         starts_b = bd["starts"]
         for seq in p["poly_sequences"]:
             a_s = int(seq["start"])
+            if free_ep_harm and not any(lo <= a_s < hi for lo, hi in locked_seq_ranges):
+                continue
             U_s = int(seq["unit"])
             k_s = int(seq["statements"])
             d_s = int(seq["deg_step"])
             vs_s = [int(vv) for vv in seq["voices"]]
+            if d_s < 0:
+                b0_st0 = int(np.searchsorted(starts_b, a_s, side="left"))
+                b1_st0 = int(np.searchsorted(starts_b, min(int(p["n_steps"]), a_s + U_s), side="left"))
+                for bq0 in range(b0_st0, min(B, b1_st0)):
+                    desc_seq_stmt0_b.add(bq0)
             liq = bool(seq.get("liquidate_last"))
             for j in range(1, k_s):
                 seg_a = a_s + j * U_s
@@ -534,6 +564,19 @@ def generate_skeleton(
                     skel_copy_at[(bq, tv_q)] = (src_b, sv_q, sh_q)
 
     stats = {"beats": B, "forced_beats": 0, "suspensions_gen": 0, "seq_beats": 0, "backtracks": 0}
+    in_entry_step_s2 = np.zeros(int(p["n_steps"]), dtype=bool)
+    if p.get("form") and p["form"].get("entries"):
+        S_e2 = int(p["form"].get("subject_steps", 0))
+        for e2 in p["form"]["entries"]:
+            e_a2 = max(0, int(e2["start"]))
+            e_b2 = min(int(p["n_steps"]), e_a2 + S_e2)
+            in_entry_step_s2[e_a2:e_b2] = True
+    in_entry_beat = np.array([bool(in_entry_step_s2[int(bd["starts"][bi])]) for bi in range(B)], dtype=bool)
+    expo_end_step_s2 = max(
+        (int(sec["end"]) for sec in (p.get("form", {}).get("sections") or []) if sec.get("type") == "exposition"),
+        default=int(bd["starts"][min(B - 1, prompt_beats)]) if B > 0 else 0,
+    )
+    expo_end_beat = int(np.searchsorted(bd["starts"], expo_end_step_s2, side="left"))
     phrase_dead_ends = np.zeros(n_tot, dtype=np.int32)
     phrase_snaps: dict[int, tuple[int, np.ndarray, np.ndarray, np.ndarray]] = {}
     phrase_bt_cnt: dict[int, int] = {}
@@ -553,31 +596,40 @@ def generate_skeleton(
                 attrs[:, pos] = max(0, fa)
                 stats["forced_beats"] += 1
                 continue
-            # True polyphonic sequence copy in Stage 2 (all active voices step together!)
+            # True polyphonic sequence copy in Stage 2 (per-candidate so 1 clash never aborts all K!)
+            skel_seq_ok = None
+            skel_seq_t = None
+            skel_seq_a = None
             if (b, v) in skel_seq_at:
                 src_b, d_shift = skel_seq_at[(b, v)]
                 src_pos = pre_len + src_b * nv + oi
                 step_b = int(bd["starts"][b])
-                all_ok = True
-                cand_t = np.empty(n_tot, dtype=np.int64)
-                cand_a = np.empty(n_tot, dtype=np.int64)
+                cp_sb = plan_chord_b[b]
+                skel_seq_ok = np.zeros(n_tot, dtype=bool)
+                skel_seq_t = np.empty(n_tot, dtype=np.int64)
+                skel_seq_a = np.empty(n_tot, dtype=np.int64)
                 for i in range(n_tot):
                     st0 = int(toks[i, src_pos])
                     sa0 = int(attrs[i, src_pos])
                     if NOTE0 <= st0 < NOTE0 + N_NOTES:
                         m0 = MIDI_LO + st0 - NOTE0
                         m_new = _diatonic(m0, d_shift, p, step_b)
-                        if not (36 <= m_new <= 86):
-                            all_ok = False
-                            break
-                        cand_t[i] = NOTE0 + m_new - MIDI_LO
-                        cand_a[i] = sa0 if sa0 > 0 else 1
+                        if cp_sb is not None and (m_new % 12) not in cp_sb:
+                            for dm_s in (-1, 1):
+                                if 36 <= m_new + dm_s <= 86 and ((m_new + dm_s) % 12) in cp_sb:
+                                    m_new = m_new + dm_s
+                                    break
+                        if 36 <= m_new <= 86:
+                            skel_seq_t[i] = NOTE0 + m_new - MIDI_LO
+                            skel_seq_a[i] = sa0 if sa0 > 0 else 1
+                            skel_seq_ok[i] = True
                     else:
-                        cand_t[i] = st0
-                        cand_a[i] = sa0
-                if all_ok:
-                    toks[:, pos] = cand_t
-                    attrs[:, pos] = cand_a
+                        skel_seq_t[i] = st0
+                        skel_seq_a[i] = sa0
+                        skel_seq_ok[i] = True
+                if skel_seq_ok.all():
+                    toks[:, pos] = skel_seq_t
+                    attrs[:, pos] = skel_seq_a
                     stats["seq_beats"] += 1
                     continue
 
@@ -789,9 +841,17 @@ def generate_skeleton(
                             ch_ok[pv - MIDI_LO] = True
                     if (ch_ok & ~ban).any():
                         ban |= ~ch_ok
-                    # Anchor bass to Stage 1.5's planned bass pitch class (inversion/root clarity!)
+                    # Anchor bass to Stage 1.5's planned bass pitch class (distance-weighted to nearest octave!)
                     if v == nv - 1 and not is_pedal and bs_pc_b is not None:
-                        b_bonus = np.where((cands_midi % 12) == bs_pc_b, 2.0, 0.0).astype(np.float32)
+                        is_bs = (cands_midi % 12) == bs_pc_b
+                        if pv is not None:
+                            near_bs = is_bs & (np.abs(cands_midi - pv) <= 7)
+                            b_bonus = np.where(near_bs, 2.4, np.where(is_bs, 0.6, 0.0)).astype(np.float32)
+                        else:
+                            b_bonus = np.where(is_bs, 2.0, 0.0).astype(np.float32)
+                        if b in desc_seq_stmt0_b:
+                            # Give descending sequences floor headroom (MIDI >= 44) so bass descends smoothly!
+                            b_bonus += np.where(cands_midi >= 44, 1.8, -1.2).astype(np.float32)
                         logits[i, NOTE0:NOTE0 + N_NOTES] += torch.tensor(b_bonus, device=dev)
                     # Bring out harmonic tension on planned 7th/diminished chords (V7 / iiø7 / vii°7):
                     # encourage voices (including 3-voice upper+bass voicings) to sound the 7th & tritone!
@@ -991,6 +1051,10 @@ def generate_skeleton(
                     in_fc = np.isin(cands_midi % 12, list(ok_pc))
                     ban = ~in_fc if (ban | ~in_fc).all() else (ban | ~in_fc)
                     mask[i, rest] = float("-inf")
+                # Exposition continuity: once a voice has finished its initial entry,
+                # it stays continuously active (no gaps) through the end of the exposition!
+                elif b < expo_end_beat and int(bd["starts"][b]) >= first_in_end.get(v, p["n_steps"]):
+                    mask[i, rest] = float("-inf")
 
                 if not ban.all():
                     mask[i, NOTE0:NOTE0 + N_NOTES][torch.tensor(ban, device=dev)] = float("-inf")
@@ -1044,10 +1108,38 @@ def generate_skeleton(
                         if a_mask[i, 1:5].max() > -1e8:
                             a_mask[i, 5] = float("-inf")
                             a_mask[i, 6] = float("-inf")
+                # Subject-independent Baroque motor-rhythm after the exposition (entry-aware!):
+                # In episodes, push 1-2 voices active; during subject entries, only push active
+                # if no voice (including the subject!) is moving yet, keeping entries uncluttered!
+                if b >= expo_end_beat and not is_pedal and not near_cad:
+                    n_act_so_far = sum(
+                        1 for oj2 in range(oi)
+                        if int(attrs[i, pre_len + b * nv + oj2]) in (2, 4, 6)
+                    )
+                    n_act_forced = sum(
+                        1 for w2 in range(nv) if w2 != v and int(forced_attr[b, w2]) in (2, 4, 6)
+                    )
+                    n_act_eff = max(n_act_so_far, n_act_so_far + (1 if (in_entry_beat[b] and n_act_forced > 0 and n_act_so_far == 0) else 0))
+                    rem_voices = nv - 1 - oi
+                    if n_act_eff == 0 and rem_voices <= 1:
+                        a_logits[i, 2] += 2.4
+                        a_logits[i, 4] += 2.0
+                        a_logits[i, 1] -= 1.8
+                        a_logits[i, 3] -= 1.6
+                    elif (not in_entry_beat[b]) and n_act_eff <= 1 and v < nv - 1:
+                        a_logits[i, 2] += 1.2
+                        a_logits[i, 4] += 1.0
+                        a_logits[i, 1] -= 0.9
             a_ch, lp_a = _top_p_sample(a_logits + a_mask, temperature, top_p, g)
 
             ch_np = ch.cpu().numpy()
             a_np = np.where((ch_np >= NOTE0) & (ch_np < NOTE0 + N_NOTES), a_ch.cpu().numpy(), 0)
+            if skel_seq_ok is not None and skel_seq_ok.any():
+                for i in range(n_tot):
+                    if skel_seq_ok[i]:
+                        ch_np[i] = skel_seq_t[i]
+                        a_np[i] = skel_seq_a[i]
+                stats["seq_beats"] += 1
             toks[:, pos] = ch_np
             attrs[:, pos] = a_np
             lp_phrase += lp_p.cpu().numpy() + np.where(a_np > 0, lp_a.cpu().numpy(), 0.0)
@@ -1284,29 +1376,52 @@ def generate_diminution(
                     step_hints[(ss_h, v_h)] = ("hold", m_h, 0.65 * w_h)
 
     # Optional polyphonic sequence map for Stage 3: (s, v) -> (src_s, deg_shift, is_stm_start)
-    # Disabled when Stage 1.5 generates free episode harmony so blind transposition NEVER
-    # stamps old pitches onto Stage 1.5's new chord progression!
+    # When Stage 1.5 generates free episode harmony, only run polyphonic sequence copying
+    # inside `locked_sequence` episodes (whose chords & voices transpose together in lockstep!).
+    locked_seq_ranges_3 = [
+        (int(sec["start"]), int(sec["end"]))
+        for sec in (p.get("form", {}).get("sections") or [])
+        if sec.get("locked_sequence")
+    ]
+    free_ep_harm_3 = bool(p.get("form", {}).get("free_episode_harmony"))
+    expo_end_step_s3 = max(
+        (int(sec["end"]) for sec in (p.get("form", {}).get("sections") or []) if sec.get("type") == "exposition"),
+        default=prompt_steps,
+    )
+    in_entry_step_s3 = np.zeros(n, dtype=bool)
+    first_in_end_s3: dict[int, int] = {}
+    if p.get("form") and p["form"].get("entries"):
+        S_exp3 = int(p["form"].get("subject_steps", 0))
+        first_in_s3: dict[int, int] = {}
+        for e_f3 in p["form"]["entries"]:
+            vv_f3 = int(e_f3["voice"])
+            st_f3 = int(e_f3["start"])
+            in_entry_step_s3[max(0, st_f3):min(n, st_f3 + S_exp3)] = True
+            if vv_f3 not in first_in_s3 or st_f3 < first_in_s3[vv_f3]:
+                first_in_s3[vv_f3] = st_f3
+                first_in_end_s3[vv_f3] = st_f3 + S_exp3
     dim_seq_at: dict[tuple[int, int], tuple[int, int, bool]] = {}
-    if not p.get("form", {}).get("free_episode_harmony"):
-        for seq in p.get("poly_sequences") or []:
-            a_s = int(seq["start"])
-            U_s = int(seq["unit"])
-            k_s = int(seq["statements"])
-            d_s = int(seq["deg_step"])
-            vs_s = [int(vv) for vv in seq["voices"]]
-            liq = bool(seq.get("liquidate_last"))
-            for j in range(1, k_s):
-                seg_a = a_s + j * U_s
-                seg_b = min(n, a_s + (j + 1) * U_s)
-                if liq and j == k_s - 1:
-                    seg_b = min(n, seg_a + max(beat_steps, U_s // 2))
-                for ss_q in range(seg_a, seg_b):
-                    src_s = ss_q - j * U_s
-                    if src_s < 0:
-                        continue
-                    for vv in vs_s:
-                        if 0 <= vv < nv and forced[ss_q, vv] < 0:
-                            dim_seq_at[(ss_q, vv)] = (src_s, j * d_s, ss_q == seg_a)
+    for seq in p.get("poly_sequences") or []:
+        a_s = int(seq["start"])
+        if free_ep_harm_3 and not any(lo <= a_s < hi for lo, hi in locked_seq_ranges_3):
+            continue
+        U_s = int(seq["unit"])
+        k_s = int(seq["statements"])
+        d_s = int(seq["deg_step"])
+        vs_s = [int(vv) for vv in seq["voices"]]
+        liq = bool(seq.get("liquidate_last"))
+        for j in range(1, k_s):
+            seg_a = a_s + j * U_s
+            seg_b = min(n, a_s + (j + 1) * U_s)
+            if liq and j == k_s - 1:
+                seg_b = min(n, seg_a + max(beat_steps, U_s // 2))
+            for ss_q in range(seg_a, seg_b):
+                src_s = ss_q - j * U_s
+                if src_s < 0:
+                    continue
+                for vv in vs_s:
+                    if 0 <= vv < nv and forced[ss_q, vv] < 0:
+                        dim_seq_at[(ss_q, vv)] = (src_s, j * d_s, ss_q == seg_a)
 
     # Countersubject restatement map for Stage 3: (s, target_v) -> (src_s, src_v, shift, is_start)
     dim_copy_at: dict[tuple[int, int], tuple[int, int, int, bool]] = {}
@@ -1552,9 +1667,11 @@ def generate_diminution(
                 elif tt == hold:
                     cur_dur += 1
                 else:
-                    # Unplanned REST inside a planned sounding beat
+                    # Unplanned REST inside a planned sounding beat (or any gap in an entered exposition voice!)
                     bi_r = int(beat_of_step[ss])
-                    if forced[ss, v] < 0 and int(skel_tok[bi_r, v]) >= NOTE0 and int(skel_attr[bi_r, v]) in (1, 2, 3, 4):
+                    if forced[ss, v] < 0 and ss < expo_end_step_s3 and ss >= first_in_end_s3.get(v, n):
+                        cost += 8.0
+                    elif forced[ss, v] < 0 and int(skel_tok[bi_r, v]) >= NOTE0 and int(skel_attr[bi_r, v]) in (1, 2, 3, 4):
                         cost += 2.8
                     cur_p, cur_dur = -1, 0
         # Harmonic cleanliness cost across the bar: penalize harsh m2/M7 clashes & non-chord beat attacks
@@ -1598,6 +1715,96 @@ def generate_diminution(
                     low_m_s = min(live_s)
                     if (low_m_s % 12) != plan_bass_s[ss]:
                         cost += 2.5
+        # Post-exposition Baroque motor-rhythm (entry-aware!) & sequence-fidelity bar score
+        if s0_bar >= expo_end_step_s3 and (final_chord is None or s0_bar < final_chord["from"]):
+            for bi_m in range(b0_k, b1_k):
+                bs_m, be_m = int(starts[bi_m]), int(ends[bi_m])
+                if be_m <= prompt_steps:
+                    continue
+                is_ped_m = ("pedal" in p and int(p["pedal"][bs_m]) == 2)
+                in_ent_m = bool(in_entry_step_s3[bs_m])
+                n_act_m = sum(
+                    1 for v in range(nv)
+                    if int(((g_one[bs_m:be_m, v] >= NOTE0) & (g_one[bs_m:be_m, v] < NOTE0 + N_NOTES)).sum()) >= 2
+                )
+                if n_act_m == 0:
+                    cost += 3.5  # frozen beat (Bach has 0-3% frozen beats!)
+                elif (not in_ent_m) and n_act_m >= 2:
+                    cost -= 0.8  # lively polyphonic counterpoint in episodes!
+                elif in_ent_m and n_act_m >= 3:
+                    cost += 1.2  # keep subject entries uncluttered (don't run 3+ voices simultaneously!)
+                # Penalize long sustained non-pedal holds >= 6 sixteenths (in episodes)
+                if not in_ent_m:
+                    for v in range(nv):
+                        if is_ped_m and v == nv - 1:
+                            continue
+                        if (g_one[bs_m:be_m, v] == hold).all() and bs_m >= 2 and int(g_one[bs_m - 1, v]) == hold:
+                            cost += 1.4
+        # Reward crisp polyphonic sequence fidelity inside locked_sequence bars!
+        for ss_q in range(max(s0_bar, prompt_steps), s1_bar):
+            for v in range(nv):
+                if (ss_q, v) in dim_seq_at:
+                    src_q, d_q, _ = dim_seq_at[(ss_q, v)]
+                    t_src = int(g_one[src_q, v])
+                    t_cur = int(g_one[ss_q, v])
+                    if t_src == hold and t_cur == hold:
+                        cost -= 0.25
+                    elif NOTE0 <= t_src < NOTE0 + N_NOTES and NOTE0 <= t_cur < NOTE0 + N_NOTES:
+                        m_exp_b = _diatonic(MIDI_LO + t_src - NOTE0, d_q, p, ss_q)
+                        m_cur_b = MIDI_LO + t_cur - NOTE0
+                        if abs(m_cur_b - m_exp_b) <= 1:
+                            cost -= 0.6
+                        else:
+                            cost += 1.0
+                    elif (t_src >= NOTE0) != (t_cur >= NOTE0):
+                        cost += 0.9
+        # Anti-loop (zero-shift lag k=3..12) & bar-to-bar pitch-band stasis score!
+        # Catches B-A-G-A|B-A-G-A AND abcdedcb|abcdedcb while sparing transposed sequences!
+        bar_len_s3 = max(1, s1_bar - s0_bar)
+        prev_bar_s0 = max(prompt_steps, s0_bar - bar_len_s3)
+        is_ped_bar = ("pedal" in p and bool((p["pedal"][s0_bar:s1_bar] == 2).any()))
+        in_seq_bar = any((ss_chk, vv_chk) in dim_seq_at for ss_chk in range(s0_bar, s1_bar) for vv_chk in range(nv))
+        if not in_seq_bar and (final_chord is None or s0_bar < final_chord["from"]):
+            for v in range(nv):
+                if is_ped_bar and v == nv - 1:
+                    continue
+                cur_atts = [
+                    MIDI_LO + int(g_one[ss_l, v]) - NOTE0
+                    for ss_l in range(max(s0_bar, prompt_steps), s1_bar)
+                    if forced[ss_l, v] < 0 and NOTE0 <= int(g_one[ss_l, v]) < NOTE0 + N_NOTES
+                ]
+                prev_atts = [
+                    MIDI_LO + int(g_one[ss_l, v]) - NOTE0
+                    for ss_l in range(prev_bar_s0, s0_bar)
+                    if forced[ss_l, v] < 0 and NOTE0 <= int(g_one[ss_l, v]) < NOTE0 + N_NOTES
+                ]
+                comb_atts = prev_atts + cur_atts
+                if len(comb_atts) >= 6:
+                    cost += 2.2 * _zero_shift_periodic_loops(comb_atts, max_lag=12)
+                # Sliding narrow-cage detector: catches aperiodic oscillation like
+                # E4-F#4-E4-D#4-E4-F#4-D#4-E4-F#4-E4-D#4-E4 while sparing 4-6 note trills!
+                if len(comb_atts) >= 8:
+                    cage_hits = 0
+                    for wi in range(len(comb_atts) - 7):
+                        w8 = comb_atts[wi : wi + 8]
+                        if (max(w8) - min(w8)) <= 3:
+                            cage_hits += 1
+                    if cage_hits > 0:
+                        cost += min(9.0, 2.5 * cage_hits)
+                if len(comb_atts) >= 10:
+                    cage10 = 0
+                    for wi in range(len(comb_atts) - 9):
+                        w10 = comb_atts[wi : wi + 10]
+                        if (max(w10) - min(w10)) <= 4:
+                            cage10 += 1
+                    if cage10 > 0:
+                        cost += min(8.0, 2.2 * cage10)
+                if len(prev_atts) >= 2 and len(cur_atts) >= 2:
+                    d_mn = abs(float(np.mean(cur_atts)) - float(np.mean(prev_atts)))
+                    if d_mn < 1.2 and abs(min(cur_atts) - min(prev_atts)) <= 1 and abs(max(cur_atts) - max(prev_atts)) <= 1:
+                        cost += 2.6
+                    elif 1.5 <= d_mn <= 6.5:
+                        cost -= 0.5
         return cost
 
     def _bar_off_chord_beats(g_one: np.ndarray, b0_bar: int, b1_bar: int) -> int:
@@ -1689,13 +1896,18 @@ def generate_diminution(
                     stats["forced"] += 1
                     continue
 
-                # True polyphonic sequence copy across all active voices (vetted by ParallelMask!)
+                # True polyphonic sequence copy across all active voices (PER-CANDIDATE, vetted by ParallelMask!)
                 seq_soft_target = None
+                seq_soft_hold = None
+                ok_seq = None
+                cand_seq = None
                 if (s, v) in dim_seq_at:
                     src_s, d_shift, is_start_q = dim_seq_at[(s, v)]
                     ok_seq = np.zeros(n_tot, dtype=bool)
                     cand_seq = np.full(n_tot, -1, dtype=np.int64)
                     seq_soft_target = np.full(n_tot, -1, dtype=np.int64)
+                    seq_soft_hold = np.zeros(n_tot, dtype=bool)
+                    cp_seq = plan_chord_s[s]
                     for i in range(n_tot):
                         t0 = int(grid[i, src_s, v])
                         # Find actual sounding pitch at src_s (for seam attacks & drift check)
@@ -1710,22 +1922,35 @@ def generate_diminution(
                         if t0 == rest or t_snd == rest:
                             cand = rest
                         elif t0 == hold and not is_start_q and prev_t != rest:
-                            # Keep HOLD only if voice v is currently on the exact shifted pitch!
+                            # Keep HOLD if voice v is on the shifted pitch (within ±1 accidental snap)!
                             m_exp = _diatonic(MIDI_LO + t_snd - NOTE0, d_shift, p, s)
-                            if pm.pitch[i, v] == m_exp and (36 <= m_exp <= 86):
+                            if s in step_to_beat and cp_seq is not None and (m_exp % 12) not in cp_seq:
+                                for dm_q in (-1, 1):
+                                    if 36 <= m_exp + dm_q <= 86 and ((m_exp + dm_q) % 12) in cp_seq:
+                                        m_exp = m_exp + dm_q
+                                        break
+                            if pm.pitch[i, v] >= 0 and abs(int(pm.pitch[i, v]) - m_exp) <= 1 and (36 <= m_exp <= 86):
                                 cand = hold
+                                seq_soft_hold[i] = True
                             elif 36 <= m_exp <= 86:
                                 cand = NOTE0 + m_exp - MIDI_LO
                             else:
                                 continue
                         elif NOTE0 <= t_snd < NOTE0 + N_NOTES:
                             m_new = _diatonic(MIDI_LO + t_snd - NOTE0, d_shift, p, s)
+                            # Snap harmonic-minor accidental (±1 semitone) onto planned chord on beats!
+                            if s in step_to_beat and cp_seq is not None and (m_new % 12) not in cp_seq:
+                                for dm_q in (-1, 1):
+                                    if 36 <= m_new + dm_q <= 86 and ((m_new + dm_q) % 12) in cp_seq:
+                                        m_new = m_new + dm_q
+                                        break
                             if not (36 <= m_new <= 86):
                                 continue
                             # Avoid A -> A re-attack across sequence seam (tie cleanly instead)
                             # and avoid A -> short REST -> A!
                             if pm.pitch[i, v] == m_new and not pm.oblig_hard[i, v]:
                                 cand = hold
+                                seq_soft_hold[i] = True
                             elif pm.pitch[i, v] < 0 and int(pm.lastp[i, v]) == m_new and (s - int(pm.rest_from[i, v])) <= beat_steps:
                                 continue
                             else:
@@ -1736,7 +1961,6 @@ def generate_diminution(
                         # Verify hard safety (no parallel 5ths/8ves, hidden 5ths, >octave leap,
                         # crossing, harsh m2/M7 clash, bare 2-voice beat diss, or wide upper spacing!)
                         is_ped_seq = "pedal" in p and int(p["pedal"][s]) == 2
-                        cp_seq = plan_chord_s[s]
                         m_eff = None
                         if NOTE0 <= cand < NOTE0 + N_NOTES:
                             c_idx = cand - NOTE0
@@ -1944,6 +2168,14 @@ def generate_diminution(
                                 mask[i, hold] = float("-inf")
                             elif is_ped_s and not res_down:
                                 mask[i, hold] = float("-inf")
+                        # Off-beat non-chord tones must be quick 16th passing/neighbor tones — never
+                        # hold a non-chord pitch (e.g. C4 over E7/G#3!) for 2+ off-beat sixteenths!
+                        if (s not in step_to_beat) and mask[i, hold] == 0.0 and cp_now is not None \
+                                and (pv_i % 12) not in cp_now and not (is_ped_s and v == nv - 1):
+                            # Keep HOLD only if it is a genuine beat-onset suspension still waiting to resolve
+                            on_s_prev = int(pm.onset[i, v])
+                            if on_s_prev not in step_to_beat or held_steps >= 2:
+                                mask[i, hold] = float("-inf")
                         # Non-pedal free voice held >= 3 beats: force it to move (no frozen whole-notes!)
                         if not is_ped_s and held_steps >= 3 * beat_steps and s in step_to_beat:
                             mask[i, hold] = float("-inf")
@@ -1985,9 +2217,15 @@ def generate_diminution(
                         logits[i, NOTE0:NOTE0 + N_NOTES] -= torch.tensor(mp, device=dev)
 
                     if hb.any():
-                        b_mask = (b_mask | hb) if not (b_mask | hb).all() else hb
-                        if hb.all():
-                            b_mask = np.zeros(N_NOTES, dtype=bool)
+                        if not (b_mask | hb).all():
+                            b_mask = b_mask | hb
+                        else:
+                            b_mask = hb if not hb.all() else np.zeros(N_NOTES, dtype=bool)
+                            rl_hb = (pm.cands < 36) | (pm.cands > 86)
+                            if pm.pitch[i, v] >= 0:
+                                rl_hb |= (np.abs(pm.cands - int(pm.pitch[i, v])) > 12)
+                            if not (b_mask | rl_hb).all():
+                                b_mask = b_mask | rl_hb
 
                     # Stage 1.5 strict harmonic guards in Stage 3 (applied softly via survival check):
                     # 1) Never attack a harsh m2/M7 clash directly against a forced voice on THIS step
@@ -2092,6 +2330,20 @@ def generate_diminution(
                             if leap_diss.any() and not (b_mask | leap_diss).all():
                                 b_mask = b_mask | leap_diss
 
+                    # 2b) Never form an unplanned augmented triad {0, 4, 8} (e.g. G#3 + C4 + E5 over E7!)
+                    if len(oth_cur) >= 2 and cp_now is not None:
+                        cp_has_aug = any(((a + 4) % 12 in cp_now and (a + 8) % 12 in cp_now) for a in cp_now)
+                        if not cp_has_aug:
+                            oth_pcs_a = {xw % 12 for _, xw in oth_cur}
+                            aug_bad_pcs = set()
+                            for pa in oth_pcs_a:
+                                if (pa + 4) % 12 in oth_pcs_a:
+                                    aug_bad_pcs.add((pa + 8) % 12)
+                            if aug_bad_pcs:
+                                aug_ban = np.isin(pm.cands % 12, list(aug_bad_pcs)) & (~np.isin(pm.cands % 12, list(cp_now)))
+                                if aug_ban.any() and not (b_mask | aug_ban).all():
+                                    b_mask = b_mask | aug_ban
+
                     # 3) Leaps (and beat entries after rest) land on Stage 1.5's planned chord tones!
                     if cp_now is not None:
                         pv_i = int(pm.pitch[i, v])
@@ -2191,7 +2443,10 @@ def generate_diminution(
                     )
                     has_non_rest = (mask[i, hold] == 0.0) or (not b_mask.all())
                     if has_non_rest:
-                        if pm.pitch[i, v] >= 0:
+                        if s < expo_end_step_s3 and s >= first_in_end_s3.get(v, n):
+                            # Exposition continuity: once a voice has entered, keep it continuous until expo ends!
+                            mask[i, rest] = float("-inf")
+                        elif pm.pitch[i, v] >= 0:
                             held_now = s - int(pm.onset[i, v])
                             is_offbeat_exit = (s not in step_to_beat)
                             is_16th_exit = (held_now < 2)
@@ -2228,6 +2483,13 @@ def generate_diminution(
                             if held_ml == 1:
                                 # Extra deterrent against jarring leaps right off a 16th note!
                                 step_bias -= np.where(da_ml >= 5, 1.8, 0.0)
+                        else:
+                            # Keep wide bass leaps (6ths, octaves, 5ths) on the beat — deter syncopated
+                            # off-beat / 16th-note spikes like Eb3 -> G2 -> Eb3!
+                            if (s not in step_to_beat) or held_ml == 1:
+                                step_bias -= np.where(da_ml >= 8, 3.8, np.where(da_ml >= 6, 2.8, 0.0))
+                            else:
+                                step_bias -= np.where((da_ml >= 8) & (da_ml != 12), 1.2, 0.0)
                         step_bias -= np.where(da_ml == 6, 2.2, 0.0)
                         step_bias -= np.where((da_ml == 8) | (da_ml == 9), 1.1 if is_bass_v else 2.4, 0.0)
                         step_bias -= np.where(da_ml == 10, 3.0, 0.0)
@@ -2244,6 +2506,25 @@ def generate_diminution(
                                 same_step = (da_ml >= 1) & (da_ml <= 2) & (np.sign(d_ml) == np.sign(d0_ml))
                                 step_bias += np.where(same_step, 0.45 if is_bass_v else 0.65, 0.0)
                         logits[i, NOTE0:NOTE0 + N_NOTES] += torch.tensor(step_bias, device=dev)
+                        # Break aperiodic narrow-cage oscillation: if the last 6+ free attacks in this
+                        # voice stayed trapped inside a <=3 semitone span (e.g. {D#4, E4, F#4}),
+                        # gently nudge the next note OUTSIDE that cage!
+                        if not (is_ped_s and v == nv - 1) and (s, v) not in dim_seq_at:
+                            rec_p = []
+                            for bk_c in range(s - 1, max(-1, s - 4 * beat_steps), -1):
+                                if forced[bk_c, v] >= 0:
+                                    break
+                                tc_c = int(grid[i, bk_c, v])
+                                if NOTE0 <= tc_c < NOTE0 + N_NOTES:
+                                    rec_p.append(MIDI_LO + tc_c - NOTE0)
+                                    if len(rec_p) >= 6:
+                                        break
+                            if len(rec_p) >= 6 and (max(rec_p) - min(rec_p)) <= 3:
+                                lo_c, hi_c = min(rec_p), max(rec_p)
+                                in_cage = (pm.cands >= lo_c) & (pm.cands <= hi_c)
+                                logits[i, NOTE0:NOTE0 + N_NOTES] -= torch.tensor(
+                                    np.where(in_cage, 2.0, 0.0).astype(np.float32), device=dev
+                                )
                     elif int(pm.lastp[i, v]) >= 0 and (s - int(pm.rest_from[i, v])) <= 2 * beat_steps:
                         # Cross-rest continuity: resume smoothly near pitch before short rest
                         da_r = np.abs(pm.cands - int(pm.lastp[i, v]))
@@ -2297,7 +2578,12 @@ def generate_diminution(
                                 for w in range(v + 1, nv)
                             )
                             if lowest_here:
-                                b_hit = np.where((pm.cands % 12) == plan_bass_s[s], 3.2, 0.0).astype(np.float32)
+                                is_b3 = (pm.cands % 12) == plan_bass_s[s]
+                                if pv_ml >= 0:
+                                    near_b3 = is_b3 & (np.abs(pm.cands - pv_ml) <= 7)
+                                    b_hit = np.where(near_b3, 3.2, np.where(is_b3, 0.5, 0.0)).astype(np.float32)
+                                else:
+                                    b_hit = np.where(is_b3, 3.2, 0.0).astype(np.float32)
                                 logits[i, NOTE0:NOTE0 + N_NOTES] += torch.tensor(b_hit, device=dev)
                         bi_tt = int(beat_of_step[s])
                         st_b3 = int(skel_tok[bi_tt, v])
@@ -2395,26 +2681,70 @@ def generate_diminution(
                             my_att_beat = 0
                             n_act_oth = 0
                         off_in_b = s - b_start_s
+                        post_expo = (s >= expo_end_step_s3) and not (is_ped_s and v == nv - 1)
+                        in_ent_s3 = bool(in_entry_step_s3[s])
                         # Clean Baroque durations: never slice a held note into weird 5/7/9/11-sixteenth values!
                         if held_steps in (5, 7, 9, 10, 11, 13, 14, 15) and is_cons_now:
-                            logits[i, hold] += 2.6
-                        if held_steps < 2 * beat_steps:
+                            logits[i, hold] += 2.2
+                        if post_expo and not in_ent_s3:
+                            # Episodes: Subject-independent Baroque motor-rhythm (Bach invariant: hold% ~ 41%,
+                            # 0-active beats < 3%, >=2 active voices on 70-89% of post-exposition beats!)
+                            if s in step_to_beat:
+                                if held_steps >= 6 and is_cons_now:
+                                    logits[i, hold] -= 4.5
+                                elif held_steps >= beat_steps and is_cons_now:
+                                    logits[i, hold] -= 2.6
+                                elif sa_v in (3, 4) and matches_skel and held_steps < beat_steps:
+                                    logits[i, hold] += 0.7
+                                elif k_att >= 2 and is_cons_now and held_steps < beat_steps:
+                                    logits[i, hold] += 0.4
+                            else:
+                                if n_act_oth == 0 and my_att_beat <= 1:
+                                    # No other voice is moving inside this beat yet -> keep Baroque pulse alive!
+                                    if off_in_b == max(2, beat_steps // 2) and held_steps >= 2:
+                                        logits[i, hold] -= 3.2
+                                    elif off_in_b in (1, 3) and held_steps in (1, 2, 3):
+                                        logits[i, hold] -= 2.2
+                                elif n_act_oth == 1 and my_att_beat <= 1:
+                                    # Build toward 2 complementary active voices (especially on clean 8th/16th grid)
+                                    if off_in_b == max(2, beat_steps // 2) and held_steps in (2, 4):
+                                        logits[i, hold] -= 1.6
+                                    elif off_in_b == 1 and held_steps == 1 and v < nv - 1:
+                                        logits[i, hold] -= 0.9
+                                elif n_act_oth >= 2 and k_att >= 2 and is_cons_now and held_steps < beat_steps:
+                                    logits[i, hold] += 0.5
+                        elif post_expo and in_ent_s3:
+                            # Subject entries: let the subject + 1 countersubject shine without 16th-note clutter!
+                            if s in step_to_beat:
+                                if held_steps >= 8 and is_cons_now:
+                                    logits[i, hold] -= 3.0
+                                elif n_act_oth >= 1 and sa_v in (3, 4) and matches_skel and held_steps < 2 * beat_steps:
+                                    logits[i, hold] += 1.0
+                                elif n_act_oth >= 2 and is_cons_now and held_steps < 2 * beat_steps:
+                                    logits[i, hold] += 0.8
+                            else:
+                                if n_act_oth == 0 and my_att_beat <= 1:
+                                    if off_in_b == max(2, beat_steps // 2) and held_steps >= 2:
+                                        logits[i, hold] -= 2.4
+                                elif n_act_oth >= 2 and is_cons_now and held_steps < 2 * beat_steps:
+                                    # Subject + another voice are already active: breathe cleanly!
+                                    logits[i, hold] += 0.9
+                        elif held_steps < 2 * beat_steps:
                             if s in step_to_beat:
                                 if sa_v in (3, 4) and matches_skel:
-                                    logits[i, hold] += 1.6
+                                    logits[i, hold] += 1.2
                                 elif k_att >= 2 and is_cons_now:
-                                    logits[i, hold] += 1.0
+                                    logits[i, hold] += 0.8
                                 elif tex_v == 2 and held_steps >= beat_steps and k_att <= 1:
                                     logits[i, hold] -= 1.8
                             else:
                                 if k_att >= 2 and is_cons_now:
-                                    logits[i, hold] += 1.6
+                                    logits[i, hold] += 1.0
                                 elif tex_v == 1 and n_act_oth >= 2 and is_cons_now and (matches_skel or held_steps < beat_steps):
-                                    logits[i, hold] += 1.6
+                                    logits[i, hold] += 1.0
                                 elif my_att_beat <= 1 and k_att <= 1 and (tex_v == 2 or n_act_oth < 2):
-                                    # Only nudge a fresh attack on clean 8th-note subdivisions (not creating 5/7/9 sixteenths!)
                                     if off_in_b == max(2, beat_steps // 2) and held_steps in (2, 4, 6) and n_act_oth == 0:
-                                        logits[i, hold] -= 1.2
+                                        logits[i, hold] -= 1.6
 
                 # Apply Stage 1.5 key + scale_penalty + chord + beat_chord tables (matches v7t consonance!)
                 if kb_dim is not None:
@@ -2472,15 +2802,26 @@ def generate_diminution(
                 if seq_soft_target is not None:
                     for i in range(n_tot):
                         if seq_soft_target[i] >= NOTE0:
-                            logits[i, int(seq_soft_target[i])] += 4.5
+                            logits[i, int(seq_soft_target[i])] += 6.0
+                        elif seq_soft_hold is not None and seq_soft_hold[i] and mask[i, hold] == 0.0:
+                            logits[i, hold] += 4.0
 
                 ch, lp_step = _top_p_sample(logits + mask, temperature, top_p, g)
                 ch_np = ch.cpu().numpy()
+                # Per-candidate sequence copy override: every candidate that passed ParallelMask
+                # keeps its exact transposed sequence token (never aborted by another candidate's clash!)
+                if ok_seq is not None and ok_seq.any():
+                    n_cp_here = 0
+                    for i in range(n_tot):
+                        if ok_seq[i]:
+                            ch_np[i] = int(cand_seq[i])
+                            n_cp_here += 1
+                    stats["seq_copied"] += n_cp_here
                 grid[:, s, v] = ch_np
                 lp_bar += lp_step.cpu().numpy()
                 for i in range(n_tot):
                     pm.decide(i, v, int(ch_np[i]))
-                stats["decisions"] += n_tot
+                stats["decisions"] += n_tot - (int(ok_seq.sum()) if ok_seq is not None else 0)
 
                 # Baroque Fortspinnung: plan figure reuse on beat onsets & record clean free figures at beat end
                 bi_now_f = int(beat_of_step[s])

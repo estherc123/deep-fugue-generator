@@ -444,6 +444,26 @@ def plan_chords_neural(
                                 else:
                                     logits[k_i, same_sid] -= pen
 
+                        # Anti-harmonic-ping-pong: deter X -> Y -> X -> Y (e.g. B7 -> Em -> B7 -> Em)!
+                        if u_abs >= 3 and not is_ped:
+                            def _abs_rq(u_q):
+                                sid_q = int(chosen[k_i, u_q - p_start]) if u_q >= p_start else int(result_ids[u_q])
+                                if sid_q <= 0:
+                                    return None
+                                return ((keys[u_q][0] + int(_STATE_ROOT_REL[sid_q])) % 12, _STATE_QUAL[sid_q])
+                            c1 = _abs_rq(u_abs - 1)
+                            c2 = _abs_rq(u_abs - 2)
+                            c3 = _abs_rq(u_abs - 3)
+                            if c1 is not None and c2 is not None and c3 is not None and c1 != c2 and c1 == c3:
+                                # Already have c2 -> c1 -> c2? Wait: u-3=c3, u-2=c2, u-1=c1 with c1==c3 => c1 -> c2 -> c1!
+                                # Strongly penalize returning to c2 right now!
+                                r_ban = (c2[0] - kt_cur) % 12
+                                q_idx = legacy_h.QUAL_NAMES.index(c2[1])
+                                for inv_c in range(4):
+                                    s_c = 1 + (r_ban * 9 + q_idx) * 4 + inv_c
+                                    if s_c < N_STATES:
+                                        logits[k_i, s_c] -= 3.8
+
             scaled = logits / max(0.15, float(temperature))
             probs = torch.softmax(scaled, dim=-1)
             if 0.0 < top_p < 1.0:
@@ -512,6 +532,22 @@ def plan_chords_neural(
             if max_run > 3:
                 score -= 0.30 * (max_run - 3)
             score -= 0.45 * tense_stalls
+            # Penalize 2-chord harmonic ping-pong (X -> Y -> X -> Y) inside phrase!
+            abs_rqs = []
+            for idx_q in range(L):
+                sid_q = int(seq[idx_q])
+                if sid_q > 0:
+                    abs_rqs.append(((keys[p_start + idx_q][0] + int(_STATE_ROOT_REL[sid_q])) % 12, _STATE_QUAL[sid_q]))
+                else:
+                    abs_rqs.append(None)
+            hp_cnt = 0
+            for idx_q in range(3, L):
+                if (abs_rqs[idx_q] is not None and abs_rqs[idx_q - 1] is not None
+                        and abs_rqs[idx_q] == abs_rqs[idx_q - 2]
+                        and abs_rqs[idx_q - 1] == abs_rqs[idx_q - 3]
+                        and abs_rqs[idx_q] != abs_rqs[idx_q - 1]):
+                    hp_cnt += 1
+            score -= 0.65 * hp_cnt
             if score > best_score:
                 best_score = score
                 best_k = k_i
