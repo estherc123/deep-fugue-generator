@@ -30,16 +30,51 @@ class Block(nn.Module):
         self.drop = drop
         self.resid_drop = nn.Dropout(drop)
 
-    def forward(self, x):
+    def forward(self, x, kv_cache=None):
         b, t, d = x.shape
         q, k, v = self.qkv(self.ln1(x)).split(d, dim=2)
         q, k, v = (z.view(b, t, self.heads, d // self.heads).transpose(1, 2)
                    for z in (q, k, v))
+        if kv_cache is not None:
+            k_prev, v_prev = kv_cache
+            k = torch.cat([k_prev, k], dim=2)
+            v = torch.cat([v_prev, v], dim=2)
+            a = F.scaled_dot_product_attention(
+                q, k, v, is_causal=(t > 1), dropout_p=self.drop if self.training else 0.0)
+            a = a.transpose(1, 2).reshape(b, t, d)
+            x = x + self.resid_drop(self.proj(a))
+            return x + self.mlp(self.ln2(x)), (k, v)
         a = F.scaled_dot_product_attention(
             q, k, v, is_causal=True, dropout_p=self.drop if self.training else 0.0)
         a = a.transpose(1, 2).reshape(b, t, d)
         x = x + self.resid_drop(self.proj(a))
         return x + self.mlp(self.ln2(x))
+
+    def forward_kv(self, x, kv_cache=None):
+        """Always returns (out, (k, v)) for incremental KV-cached decoding."""
+        b, t, d = x.shape
+        q, k, v = self.qkv(self.ln1(x)).split(d, dim=2)
+        q, k, v = (z.view(b, t, self.heads, d // self.heads).transpose(1, 2)
+                   for z in (q, k, v))
+        if kv_cache is not None:
+            k_prev, v_prev = kv_cache
+            k = torch.cat([k_prev, k], dim=2)
+            v = torch.cat([v_prev, v], dim=2)
+        if t == 1:
+            a = F.scaled_dot_product_attention(q, k, v, is_causal=False, dropout_p=0.0)
+        elif kv_cache is None:
+            a = F.scaled_dot_product_attention(q, k, v, is_causal=True, dropout_p=0.0)
+        else:
+            # Multi-token chunk appended to non-empty cache (e.g. [SKEL] chunk in Stage 3)
+            s_prev = kv_cache[0].size(2)
+            s_tot = k.size(2)
+            q_pos = torch.arange(s_prev, s_tot, device=x.device).unsqueeze(1)
+            k_pos = torch.arange(0, s_tot, device=x.device).unsqueeze(0)
+            attn_mask = k_pos <= q_pos
+            a = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=0.0)
+        a = a.transpose(1, 2).reshape(b, t, d)
+        x = x + self.resid_drop(self.proj(a))
+        return x + self.mlp(self.ln2(x)), (k, v)
 
 
 class FugueGenerator(nn.Module):

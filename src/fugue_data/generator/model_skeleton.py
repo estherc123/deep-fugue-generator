@@ -70,6 +70,22 @@ class SkeletonGenerator(nn.Module):
             x = blk(x)
         return self.ln(x)
 
+    def hidden_kv(self, idx: torch.Tensor, attr_in: torch.Tensor,
+                  feats: dict[str, torch.Tensor], pos_offset: int = 0,
+                  past_kv: list | None = None):
+        """Incremental KV-cached forward returning (hidden, new_past_kv)."""
+        b, t = idx.shape
+        pos = torch.arange(pos_offset, pos_offset + t, device=idx.device)
+        x = self.tok(idx) + self.attr_emb(attr_in) + self.pos(pos)
+        for k, emb in self.feat.items():
+            if k in feats:
+                x = x + emb(feats[k])
+        new_kv = []
+        for li, blk in enumerate(self.blocks):
+            x, kv = blk.forward_kv(x, None if past_kv is None else past_kv[li])
+            new_kv.append(kv)
+        return self.ln(x), new_kv
+
     def attr_logits(self, h: torch.Tensor, pitch_tok: torch.Tensor) -> torch.Tensor:
         """Attribute logits given final hidden state `h` and target/sampled pitch token."""
         p_emb = self.tok(pitch_tok.clamp(min=0))

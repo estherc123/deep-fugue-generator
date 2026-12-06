@@ -875,9 +875,14 @@ def realise_plan(form: dict, subject, rng, piece_id="planned") -> dict:
                 key_rel[s] = sec["key"]
         elif sec["type"] == "episode":
             prev = key_rel[sec["start"] - 1] if sec["start"] > 0 else (0, mode == "minor")
-            # a sequential episode pivots to the next key from its start (its
-            # chain is written in that key); a free one modulates at its middle
-            mid = sec["start"] if sec.get("sequence") else sec["start"] + (sec["end"] - sec["start"]) // 2
+            # a rigid formulaic sequence pivots to the next key from its start;
+            # a free (or neural-harmonized!) episode stays in `prev` for the first half
+            # so Stage 1.5 builds up a genuine Bach modulation across the middle!
+            use_gradual = (not sec.get("sequence")) or bool(form.get("free_episode_harmony"))
+            mid = sec["start"] + (sec["end"] - sec["start"]) // 2 if use_gradual else sec["start"]
+            # Snap modulation point cleanly to a barline when possible
+            if use_gradual and bar > 0:
+                mid = max(sec["start"] + bar, min(sec["end"] - bar, ((mid + bar // 2) // bar) * bar))
             for s in range(sec["start"], sec["end"]):
                 key_rel[s] = prev if s < mid else sec["to_key"]
     for e in form["entries"]:
@@ -993,23 +998,24 @@ def realise_plan(form: dict, subject, rng, piece_id="planned") -> dict:
             for j in range(nb):
                 spans.append((a + j * beat, a + (j + 1) * beat, (4 - j) % 7, 1))
             step = -2
-        for s_a, s_b, deg, inv in spans:
-            r = sc[deg] if deg < len(sc) else sc[deg % 7]
-            third = (sc[(deg + 2) % 7] - r) % 12
-            fifth = (sc[(deg + 4) % 7] - r) % 12
-            q = "maj" if third == 4 and fifth == 7 else "min" if third == 3 and fifth == 7 else \
-                "dim" if third == 3 and fifth == 6 else "aug"
-            if form.get("sevenths") and kind == "fifths":
-                # a chain of diatonic sevenths (each 7th prepared, resolving down)
-                sev = (sc[(deg + 6) % 7] - r) % 12
-                q = {("maj", 11): "maj7", ("maj", 10): "dom7", ("min", 10): "min7",
-                     ("dim", 10): "hdim7", ("dim", 9): "dim7"}.get((q, sev), q)
-            for u in range(s_a // unit, min(U, max(s_a // unit + 1, s_b // unit))):
-                # the chain is in the target key; chord states are relative to
-                # the key in force at that unit
-                local = key_rel[min(n - 1, u * unit)][0]
-                r_loc = (sec["to_key"][0] + r - local) % 12
-                put(u, S_(r_loc, (q,), (inv,)))
+        if not form.get("free_episode_harmony"):
+            for s_a, s_b, deg, inv in spans:
+                r = sc[deg] if deg < len(sc) else sc[deg % 7]
+                third = (sc[(deg + 2) % 7] - r) % 12
+                fifth = (sc[(deg + 4) % 7] - r) % 12
+                q = "maj" if third == 4 and fifth == 7 else "min" if third == 3 and fifth == 7 else \
+                    "dim" if third == 3 and fifth == 6 else "aug"
+                if form.get("sevenths") and kind == "fifths":
+                    # a chain of diatonic sevenths (each 7th prepared, resolving down)
+                    sev = (sc[(deg + 6) % 7] - r) % 12
+                    q = {("maj", 11): "maj7", ("maj", 10): "dom7", ("min", 10): "min7",
+                         ("dim", 10): "hdim7", ("dim", 9): "dim7"}.get((q, sev), q)
+                for u in range(s_a // unit, min(U, max(s_a // unit + 1, s_b // unit))):
+                    # the chain is in the target key; chord states are relative to
+                    # the key in force at that unit
+                    local = key_rel[min(n - 1, u * unit)][0]
+                    r_loc = (sec["to_key"][0] + r - local) % 12
+                    put(u, S_(r_loc, (q,), (inv,)))
         # the melodic restatement: top and bottom active voices
         active = [v for v in range(nv) if v != sec.get("rest_voice")]
         unit_steps = bar if kind != "falling63" else 2 * beat
@@ -1018,13 +1024,68 @@ def realise_plan(form: dict, subject, rng, piece_id="planned") -> dict:
             for v in (active[0], active[-1]):
                 seq_list.append({"voice": v, "start": a, "unit": unit_steps, "statements": int(stm),
                                  "step": step})
-    states = harmony.plan_chords(
-        U, [keys_abs[min(n - 1, u * unit)] for u in range(U)], fixed, allowed, rng,
-        weak_notes=weak, seventh_bonus=SEVENTH_BONUS if form.get("sevenths") else 0.0,
-        stay_bonus=1.0 if form.get("smooth_harmony") else 0.0,
-        per_bar_units=per_bar,
-        bass_smooth=1.0 if form.get("smooth_harmony") else 0.0,
-    )
+    keys_u = [keys_abs[min(n - 1, u * unit)] for u in range(U)]
+    if form.get("harmony_model"):
+        from .harmony_neural import plan_chords_neural
+
+        # Build phrase boundaries from Stage 1 cadences so the neural model plans
+        # authentic Bach harmonic arcs directly into each cadence & key area!
+        cad_cuts = []
+        for c in sorted(form["cadences"], key=lambda x: x["step"]):
+            cu = min(U - 1, max(0, int(c["step"] // unit)))
+            ct = c["type"]
+            ct_norm = "PAC" if ct in ("final", "PAC") else ("HC" if ct in ("HC", "HC_before") else ct)
+            if ct_norm not in ("PAC", "IAC", "HC", "DC"):
+                ct_norm = "none"
+            cad_cuts.append((cu, ct_norm))
+        p_bounds = []
+        cur_s = 0
+        for cu, ct_norm in cad_cuts:
+            e_u = min(U, cu + 1)
+            if e_u - cur_s >= 6:
+                p_bounds.append((cur_s, e_u, ct_norm))
+                cur_s = e_u
+        if cur_s < U:
+            p_bounds.append((cur_s, U, "PAC"))
+
+        # Mark units occupied by forced subject/answer entries (so phrases NEVER split mid-subject!)
+        # and Stage 1 section starts + explicit pedal pitch classes!
+        entry_busy = np.zeros(U, dtype=bool)
+        for e_ent in form["entries"]:
+            u0_e = max(0, int(e_ent["start"] // unit))
+            u1_e = min(U, int((e_ent["start"] + form["subject_steps"] + unit - 1) // unit))
+            entry_busy[u0_e:u1_e] = True
+        sec_starts = {max(0, min(U - 1, int(sec["start"] // unit))) for sec in form["sections"]}
+        pedal_pcs_u = [-1] * U
+        for q_ped in form["pedals"]:
+            p_abs = (tonic + q_ped["degree"]) % 12
+            for u_p in range(q_ped["start"] // unit, min(U, q_ped["end"] // unit)):
+                pedal_pcs_u[u_p] = (p_abs - keys_u[u_p][0]) % 12
+
+        states = plan_chords_neural(
+            U, keys_u, fixed, allowed, rng,
+            ckpt_path=form["harmony_model"],
+            weak_notes=weak,
+            seventh_bonus=0.30 if form.get("sevenths") else 0.0,
+            per_bar_units=per_bar,
+            bass_smooth=1.0 if form.get("smooth_harmony") else 0.0,
+            phrase_bounds=p_bounds,
+            genre=form.get("harmony_genre", "any"),
+            richness=int(form.get("harmony_richness", 2)),
+            adaptive_richness=True,
+            pedal_pcs=pedal_pcs_u,
+            entry_busy=entry_busy,
+            section_starts=sec_starts,
+            n_candidates=16,
+        )
+    else:
+        states = harmony.plan_chords(
+            U, keys_u, fixed, allowed, rng,
+            weak_notes=weak, seventh_bonus=SEVENTH_BONUS if form.get("sevenths") else 0.0,
+            stay_bonus=1.0 if form.get("smooth_harmony") else 0.0,
+            per_bar_units=per_bar,
+            bass_smooth=1.0 if form.get("smooth_harmony") else 0.0,
+        )
     chord = np.ones(n, dtype=np.int16)
     bass = np.ones(n, dtype=np.int16)
     for u, st in enumerate(states):
@@ -1034,7 +1095,8 @@ def realise_plan(form: dict, subject, rng, piece_id="planned") -> dict:
         r, q, inv = st
         root = (kt + r) % 12
         code = 2 + 12 * QUAL_NAMES.index(q) + (root - tonic) % 12
-        b_pc = root if inv == 0 else (root + harmony.QUALS[q][1]) % 12
+        tones_q = harmony.QUALS[q]
+        b_pc = (root + tones_q[min(int(inv), len(tones_q) - 1)]) % 12
         chord[u * unit:(u + 1) * unit] = code
         bass[u * unit:(u + 1) * unit] = 2 + (b_pc - tonic) % 12
     nxt = np.ones(n, dtype=np.int16)
@@ -1309,7 +1371,8 @@ def _close_written_leaps(p, form, n, nv):
 
 def plan_piece(subject, meter, mode, tonic, nv, seed=0, piece_id="planned", groups=None,
                motives=False, paced=False, sevenths=False, smooth_harmony=False,
-               varied_motives=False):
+               varied_motives=False, harmony_model=None, harmony_richness=2,
+               harmony_genre="any", free_episode_harmony=False):
     """groups: number of middle-section entry groups (default 2-4; 6-8 gives a
     fugue at the scale of BWV 543). motives: episodes worked from subject
     fragments (episode_motives). varied_motives: Stage 1 motivic variation,
@@ -1320,6 +1383,11 @@ def plan_piece(subject, meter, mode, tonic, nv, seed=0, piece_id="planned", grou
     form["episode_motives"] = motives
     form["varied_motives"] = varied_motives
     form["sevenths"] = sevenths
+    if harmony_model:
+        form["harmony_model"] = str(harmony_model)
+        form["harmony_richness"] = int(harmony_richness)
+        form["harmony_genre"] = str(harmony_genre)
+        form["free_episode_harmony"] = bool(free_episode_harmony)
     if smooth_harmony:
         form["smooth_harmony"] = True
     if paced:

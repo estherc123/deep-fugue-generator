@@ -163,10 +163,13 @@ def compose_hierarchical(args):
         ref = None
         name = args.name or f"orig_{mode}_s{args.seed}"
 
-    # Stage 1 + 1.5: Macro form + subject-fitted smooth chord progression + 7ths + varied motives/sequences
+    # Stage 1 + 1.5: Macro form + subject-fitted chord progression (neural Bach or legacy HMM)
     p = plan_piece(subject, meter, mode, tonic, nv, seed=args.seed, piece_id=name,
                    groups=args.groups, motives=args.motives, paced=True,
-                   sevenths=True, smooth_harmony=True, varied_motives=args.varied_motives)
+                   sevenths=True, smooth_harmony=True, varied_motives=args.varied_motives,
+                   harmony_model=args.harmony_model, harmony_richness=args.harmony_richness,
+                   harmony_genre=args.harmony_genre,
+                   free_episode_harmony=args.free_episode_harmony)
     bd = piece_beat_data(p)
     prompt_steps = int(p["prompt_steps"])
     prompt_beats = int(np.searchsorted(bd["starts"], prompt_steps, side="left"))
@@ -197,6 +200,8 @@ def compose_hierarchical(args):
     audits = _save_outputs(
         out_root / name, name, p, grids, skels, prompt_steps, ref,
         {"mode_hier": "stage1_2_3", "skel_model": args.skel_model, "dim_model": args.dim_model,
+         "harmony_model": args.harmony_model, "harmony_richness": args.harmony_richness,
+         "harmony_genre": args.harmony_genre, "free_episode_harmony": args.free_episode_harmony,
          "seed": args.seed, "subject_from": args.subject_from, "motives": args.motives,
          "varied_motives": args.varied_motives, "motif_log": p.get("motif_log", []),
          "skel_stats": sstats, "dim_stats": dstats_all},
@@ -223,6 +228,14 @@ def main(argv=None) -> int:
     ap.add_argument("--voices", type=int, default=3)
     ap.add_argument("--skel-model", default="data/models/skeleton_v3.pt")
     ap.add_argument("--dim-model", default="data/models/diminution_v1.pt")
+    ap.add_argument("--harmony-model", default=None,
+                    help="Stage 1.5 Neural Bach Phrase Chord Generator checkpoint (optional; replaces HMM)")
+    ap.add_argument("--harmony-richness", type=int, default=2, choices=[0, 1, 2, 3],
+                    help="0=diatonic, 1=standard, 2=chromatic/adventurous, 3=any")
+    ap.add_argument("--harmony-genre", default="any",
+                    help="Optional Bach genre conditioning: any, chorale, fugue, prelude, keyboard, organ, concerto_orch, chamber_solo, vocal")
+    ap.add_argument("--free-episode-harmony", action="store_true",
+                    help="Let Stage 1.5 neural chord generator invent episode progressions freely instead of rigid formulaic sequence chords")
     ap.add_argument("--samples", type=int, default=2)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--groups", type=int, default=None)

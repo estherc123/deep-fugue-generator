@@ -107,6 +107,26 @@ class DiminutionGenerator(nn.Module):
             x = blk(x)
         return self.head(self.ln(x))
 
+    def forward_kv(self, idx: torch.Tensor, attr_in: torch.Tensor,
+                   cur_fx: dict[str, torch.Tensor],
+                   next_fx: dict[str, torch.Tensor],
+                   pos_offset: int = 0, past_kv: list | None = None):
+        """Incremental KV-cached forward returning (logits, new_past_kv)."""
+        b, t = idx.shape
+        pos = torch.arange(pos_offset, pos_offset + t, device=idx.device)
+        x = self.tok(idx) + self.attr_emb(attr_in) + self.pos(pos)
+        for k, emb in self.cur_feat.items():
+            if k in cur_fx:
+                x = x + emb(cur_fx[k])
+        for k, emb in self.next_feat.items():
+            if k in next_fx:
+                x = x + emb(next_fx[k])
+        new_kv = []
+        for li, blk in enumerate(self.blocks):
+            x, kv = blk.forward_kv(x, None if past_kv is None else past_kv[li])
+            new_kv.append(kv)
+        return self.head(self.ln(x)), new_kv
+
 
 def load_diminution_model(path: Path, dev: str = "cuda"):
     ck = torch.load(path, map_location=dev, weights_only=False)
