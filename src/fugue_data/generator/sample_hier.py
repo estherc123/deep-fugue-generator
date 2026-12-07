@@ -2088,7 +2088,7 @@ def generate_diminution(
                             and (s - int(pm.rest_from[i, v])) <= beat_steps \
                             and abs(int(pm.lastp[i, v]) - int(next_forced[s, v])) > 12:
                         mask[i, rest] = float("-inf")
-                    if pm.oblig_hard[i, v]:
+                    if pm.oblig_hard[i, v] or pm.oblig[i, v] > 0:
                         mask[i, rest] = float("-inf")
                     if pm.pitch[i, v] >= 0 and hb[pm.pitch[i, v] - MIDI_LO] and pm.forced_leaps(i, v):
                         mask[i, hold] = float("-inf")
@@ -2227,6 +2227,58 @@ def generate_diminution(
                             if not (b_mask | rl_hb).all():
                                 b_mask = b_mask | rl_hb
 
+                    # Enforce beat-onset suspension / dissonance resolution (pm.oblig) as a hard
+                    # survival-checked mask: held beat dissonances (oblig==2) MUST step DOWN (-1/-2),
+                    # and struck beat dissonances (oblig==1) MUST leave by step (+/-1 or +/-2)!
+                    if pm.oblig[i, v] > 0 and pm.pitch[i, v] >= 0:
+                        pv_ob = int(pm.pitch[i, v])
+                        d_ob = pm.cands - pv_ob
+                        if pm.oblig[i, v] == 2:
+                            ob_ban = ~((d_ob >= -2) & (d_ob <= -1))
+                        else:
+                            ob_ban = ~((np.abs(d_ob) >= 1) & (np.abs(d_ob) <= 2))
+                        if not (b_mask | ob_ban).all():
+                            b_mask = b_mask | ob_ban
+                            # Don't freeze a held suspension across an entire beat without resolving!
+                            if pm.oblig[i, v] == 2 and mask[i, hold] == 0.0 and (s - int(pm.onset[i, v])) >= max(2, beat_steps // 2):
+                                mask[i, hold] = float("-inf")
+
+                    # Off-beat & beat doubled leading-tone guard + minor-key chromatic flicker guard
+                    # (stops G#3+G#4 doubled leading tones, D#4->D4 inside B:dom7, and descending #7->#6!)
+                    if kinfo is not None:
+                        kt_k, min_k = kinfo
+                        lt_k = (kt_k + 11) % 12
+                        # 1) Never double the local-key leading tone against another sounding non-pedal voice
+                        oth_has_lt = any(
+                            (int(pm.new[i, w]) if pm.new[i, w] != -2 else int(pm.pitch[i, w])) >= 0
+                            and ((int(pm.new[i, w]) if pm.new[i, w] != -2 else int(pm.pitch[i, w])) % 12 == lt_k)
+                            for w in range(nv) if w != v and not (is_ped_s and w == nv - 1)
+                        )
+                        if oth_has_lt:
+                            lt_ban = (pm.cands % 12 == lt_k)
+                            if not (b_mask | lt_ban).all():
+                                b_mask = b_mask | lt_ban
+                            if pm.pitch[i, v] >= 0 and (int(pm.pitch[i, v]) % 12 == lt_k) and mask[i, hold] == 0.0:
+                                mask[i, hold] = float("-inf")
+                        # 2) Minor-key dominant-3rd / chromatic inflection discipline
+                        if min_k:
+                            nat7_k = (kt_k + 10) % 12
+                            r6_k = (kt_k + 9) % 12
+                            chrom_ban = np.zeros(N_NOTES, dtype=bool)
+                            # If planned chord contains the raised leading tone (e.g. V / V7 / vii°),
+                            # block natural-7 (e.g. D♮ inside B:dom7, G♮ inside E:maj)!
+                            if cp_now is not None and (lt_k in cp_now) and (nat7_k not in cp_now):
+                                chrom_ban |= (pm.cands % 12 == nat7_k)
+                            if pm.pitch[i, v] >= 0:
+                                pv_c = int(pm.pitch[i, v])
+                                if (pv_c % 12) == lt_k:
+                                    # Never descend #7 -> #6 in minor (e.g. G#3 -> F#3) or flicker #7 -> b7 on V!
+                                    chrom_ban |= (pm.cands == pv_c - 2)
+                                    if cp_now is not None and (lt_k in cp_now):
+                                        chrom_ban |= (pm.cands == pv_c - 1)
+                            if chrom_ban.any() and not (b_mask | chrom_ban).all():
+                                b_mask = b_mask | chrom_ban
+
                     # Stage 1.5 strict harmonic guards in Stage 3 (applied softly via survival check):
                     # 1) Never attack a harsh m2/M7 clash directly against a forced voice on THIS step
                     #    (even when the forced voice moved by step, e.g. C#4 vs C4*!).
@@ -2253,24 +2305,31 @@ def generate_diminution(
                             oth_cur.append((w, xw))
                     low_cur = min((xw for _, xw in oth_cur), default=10 ** 6)
 
-                    # Split harsh m2/M7 (high priority, applied on beats AND off-beat 8th positions!)
-                    # from softer beat-onset guards so harsh semitone clashes are NEVER silently dropped!
+                    # Split harsh m2/M7 (high priority, applied on ALL steps! On odd 16ths, only permit
+                    # a single-16th stepwise oblique passing/neighbor tone against a HELD voice, never a
+                    # simultaneous moving-voice collision like G3+F#4 or F3+E4!)
                     if oth_cur:
+                        pv_hm = int(pm.pitch[i, v])
                         harsh_m27 = np.zeros(N_NOTES, dtype=bool)
-                        for _, xw in oth_cur:
-                            harsh_m27 |= np.isin(np.abs(pm.cands - xw) % 12, (1, 11))
-                        if s in step_to_beat or (s % 2 == 0):
-                            if harsh_m27.any():
-                                if not (b_mask | harsh_m27).all():
-                                    b_mask = b_mask | harsh_m27
-                                elif s in step_to_beat:
-                                    # Even under tight oblig/melodic constraints, prefer avoiding m2/M7
-                                    # while keeping compass [36, 86] and max-octave leap intact!
-                                    base_safe = pm.banned(i, v) | (pm.cands < 36) | (pm.cands > 86) | harsh_m27
-                                    if pm.pitch[i, v] >= 0:
-                                        base_safe |= (np.abs(pm.cands - int(pm.pitch[i, v])) > 12)
-                                    if not base_safe.all():
-                                        b_mask = base_safe
+                        for w_h, xw in oth_cur:
+                            is_m27 = np.isin(np.abs(pm.cands - xw) % 12, (1, 11))
+                            if (s not in step_to_beat) and (s % 2 == 1) and pv_hm >= 0:
+                                # Allow oblique stepwise 16th passing tone ONLY if voice w_h is HOLDING
+                                w_holding = (pm.new[i, w_h] == -2) or (int(pm.pitch[i, w_h]) == xw)
+                                if w_holding:
+                                    is_m27 &= ~((np.abs(pm.cands - pv_hm) >= 1) & (np.abs(pm.cands - pv_hm) <= 2))
+                            harsh_m27 |= is_m27
+                        if harsh_m27.any():
+                            if not (b_mask | harsh_m27).all():
+                                b_mask = b_mask | harsh_m27
+                            elif s in step_to_beat:
+                                # Even under tight oblig/melodic constraints, prefer avoiding m2/M7
+                                # while keeping compass [36, 86] and max-octave leap intact!
+                                base_safe = pm.banned(i, v) | (pm.cands < 36) | (pm.cands > 86) | harsh_m27
+                                if pm.pitch[i, v] >= 0:
+                                    base_safe |= (np.abs(pm.cands - int(pm.pitch[i, v])) > 12)
+                                if not base_safe.all():
+                                    b_mask = base_safe
 
                     if s in step_to_beat:
                         if plan_key_s[s] is not None:
@@ -2303,13 +2362,18 @@ def generate_diminution(
                         # Resolve-to-consonance: never chain consecutive dissonances (e.g. M9 -> M9 -> m7!)
                         if (pm.oblig[i, v] > 0 or pm.oblig_hard[i, v]) and not (b_mask | diss_any).all():
                             b_mask = b_mask | diss_any
-                        # Ban parallel 2nds/7ths/9ths against any moving voice w
+                        # Ban parallel 2nds/7ths/9ths against any moving voice w, AND parallel bare
+                        # perfect 4ths in 2-voice textures (and unprepared bare 4ths on 8th sub-beats)!
                         if pv_d >= 0:
                             p27_ban = np.zeros(N_NOTES, dtype=bool)
                             for w, xw in oth_cur:
                                 pw = int(pm.pitch[i, w])
                                 if pw >= 0 and abs(pv_d - pw) % 12 in (1, 2, 10, 11):
                                     p27_ban |= np.isin(np.abs(pm.cands - xw) % 12, (1, 2, 10, 11))
+                                if len(oth_cur) == 1 and pw >= 0 and abs(pv_d - pw) % 12 == 5:
+                                    p27_ban |= (np.abs(pm.cands - xw) % 12 == 5)
+                            if len(oth_cur) == 1 and (s % 2 == 0) and (s not in step_to_beat):
+                                p27_ban |= (np.abs(pm.cands - oth_cur[0][1]) % 12 == 5)
                             if p27_ban.any() and not (b_mask | p27_ban).all():
                                 b_mask = b_mask | p27_ban
                             # Never leap onto ANY vertical dissonance (except a small chord-arpeggio
