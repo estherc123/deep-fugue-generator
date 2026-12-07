@@ -27,7 +27,7 @@ import torch.nn.functional as F
 from .encode import NOTE0, SEG, STOI, load_corpus, prefix_tokens
 from .model_diminution import (CUR_FEATURES, NEXT_FEATURES, SEG_SKEL,
                                load_diminution_model)
-from .rewards_hier import DEFAULT_DIM_WEIGHTS, score_diminution_rollout
+from .rewards_hier import DEFAULT_DIM_WEIGHTS, discounted_failure_costs, score_diminution_rollout
 from .skeleton import N_NOTES, diminution_order, piece_beat_data
 from .train import _repo_root, _shift_ok
 from .train_diminution import _bar_music_chunk, _bar_skel_chunk
@@ -300,8 +300,15 @@ def rollout_diminution_group(
     music_spans = [(bk, a, b) for kind, bk, a, b in spans if kind == "music"]
     rewards = []
     comps_list = []
+    forced_dead_ends = []
+    forbidden_or_harmony_events = []
+    failure_cost = np.zeros((G, T - 1), dtype=np.float32)
+    # Position j-1 predicts token j. Include forced MUSIC positions in the
+    # timeline, but never train on those positions or on SKEL targets.
+    music_targets = np.concatenate([np.arange(a - 1, b - 1) for _, a, b in music_spans])
     for i in range(G):
         grid_i = np.concatenate([seq_np[i, a:b].reshape(-1, nv)[:, inv_order] for _, a, b in music_spans], axis=0)
+        events = np.zeros_like(grid_i, dtype=np.float32)
         r_tot, comps = score_diminution_rollout(
             grid_i, gen_off, len(grid_i),
             meter=meter, tonic=tonic, mode=mode,
@@ -309,7 +316,11 @@ def rollout_diminution_group(
             keys=keys_win, skel_tok=sk_win, starts_b=starts_win,
             forced_mask=forced_win, chords=bd["feats_b"]["chord"][b0_all:b1_all],
             pedals=bd["feats_b"]["pedal"][b0_all:b1_all],
+            failure_events=events, last_voice=order[-1],
         )
+        failure_cost[i, music_targets] = discounted_failure_costs(events, order, beat_steps)
+        forced_dead_ends.append(np.count_nonzero(events == 2))
+        forbidden_or_harmony_events.append(np.count_nonzero(events > 0))
         rewards.append(r_tot)
         comps_list.append(comps)
 
@@ -320,6 +331,9 @@ def rollout_diminution_group(
         "nf_all": nf_all,
         "old_lp": old_lp,
         "free_mask": free_mask,
+        "failure_cost": torch.from_numpy(failure_cost).to(dev),
+        "forced_dead_ends": forced_dead_ends,
+        "failure_events": forbidden_or_harmony_events,
         "rewards": np.array(rewards, dtype=np.float32),
         "comps": comps_list,
     }
@@ -378,7 +392,10 @@ def grpo_dim_loss(
         ref_lp = F.log_softmax(ref_lm, dim=-1).gather(-1, tgt_m.unsqueeze(-1)).squeeze(-1)
 
     old_lp = roll["old_lp"][:, fm]
-    adv_e = adv.unsqueeze(1).expand_as(new_lp)
+    # Baseline at the same free decision in the same prompt. A constant
+    # unavoidable fault shared by all candidates supplies no local gradient.
+    risk = roll["failure_cost"][:, fm]
+    adv_e = adv[:, None] - (risk - risk.mean(dim=0, keepdim=True))
 
     ratio = torch.exp((new_lp - old_lp).clamp(-8.0, 8.0))
     s1 = ratio * adv_e
@@ -410,16 +427,22 @@ def evaluate_dim_val(model, val_items: list[dict], G: int, dev: str, seed: int =
     g_rng = torch.Generator(device=dev)
     g_rng.manual_seed(seed)
     all_r = []
+    dead_ends = []
+    failures = []
     comp_sums: dict[str, float] = {}
     n_tot = 0
     for it in val_items:
         roll = rollout_diminution_group(model, it, G, dev, temp=0.85, top_p=0.95, g_rng=g_rng)
         all_r.extend(roll["rewards"].tolist())
+        dead_ends.extend(roll["forced_dead_ends"])
+        failures.extend(roll["failure_events"])
         for c in roll["comps"]:
             for k, v in c.items():
                 comp_sums[k] = comp_sums.get(k, 0.0) + v
             n_tot += 1
-    out = {"reward": round(float(np.mean(all_r)), 4)}
+    out = {"reward": round(float(np.mean(all_r)), 4),
+           "forced_dead_ends_per_rollout": round(float(np.mean(dead_ends)), 4),
+           "failure_events_per_rollout": round(float(np.mean(failures)), 4)}
     for k, v in comp_sums.items():
         out[k] = round(v / max(1, n_tot), 4)
     return out

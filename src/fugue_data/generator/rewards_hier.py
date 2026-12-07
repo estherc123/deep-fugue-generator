@@ -405,6 +405,19 @@ DEFAULT_DIM_WEIGHTS = {
 }
 
 
+def discounted_failure_costs(events: np.ndarray, order: list[int], beat_steps: int) -> np.ndarray:
+    """Return peak discounted future cost at each decision in emission order.
+
+    events uses canonical voice columns. The half-life is one musical beat
+    regardless of meter or voice count. Interleaved skeleton tokens take no time.
+    """
+    costs = events[:, order].flatten()
+    discount = 0.5 ** (1 / (beat_steps * len(order)))
+    for j in range(len(costs) - 2, -1, -1):
+        costs[j] = max(costs[j], discount * costs[j + 1])
+    return costs
+
+
 def score_diminution_rollout(
     grid: np.ndarray,
     s0: int,
@@ -423,6 +436,8 @@ def score_diminution_rollout(
     extra_fn=None,
     chords=None,
     pedals=None,
+    failure_events=None,
+    last_voice=None,
 ) -> tuple[float, dict[str, float]]:
     """Score rolled-out 16th-note window [s0, s1) stitched onto context [0, s0)."""
     w = weights or DEFAULT_DIM_WEIGHTS
@@ -432,7 +447,27 @@ def score_diminution_rollout(
     keys_seg = keys[:s1]
 
     # --- 1. Exact bach_rules.check on the rolled-out region [s0, s1) ---
-    hits = check(seg, meter=meter, tonic=tonic, mode=mode, keys=keys_seg, start=s0)
+    hits = check(seg, meter=meter, tonic=tonic, mode=mode, keys=keys_seg,
+                 start=s0, fixed=forced_mask)
+    if failure_events is not None:
+        # Vertical faults are observable once the row is voiced. Melodic faults
+        # are observable as soon as that voice emits the offending attack.
+        melodic = {"aug2", "range", "leap_big", "leap_maj7"}
+        for rule, step, voice in hits:
+            if rule not in FORBIDDEN:
+                continue
+            pinned = forced_mask is not None and forced_mask[step, voice]
+            if rule in melodic:
+                if pinned and rule == "range":
+                    continue  # The plan specifies an out-of-range pitch.
+                # For a forbidden leap into a pinned attack the legal action
+                # set is empty. check(fixed=...) excludes fixed-to-fixed leaps.
+                severity = 2.0 if pinned else 1.0
+                slot = voice
+            else:
+                severity = 1.0
+                slot = last_voice
+            failure_events[step, slot] = max(failure_events[step, slot], severity)
     if forced_mask is not None:
         hits = [(r, s, v) for r, s, v in hits
                 if not (0 <= v < nv and 0 <= s < len(forced_mask) and forced_mask[s, v])]
@@ -475,6 +510,15 @@ def score_diminution_rollout(
         tot_beats += 1
         ps = [int(snd[sb, v]) for v in range(nv)]
         pcs = chord_pcs(chords[bi], tonic) if chords is not None else None
+        if failure_events is not None and pcs and ps[-1] >= 0 and ps[-1] % 12 not in pcs:
+            if (pedals is None or pedals[bi] != 2) and not (forced_mask is not None and forced_mask[sb, -1]):
+                # A new off-chord bass attack is immediately detectable. A tie
+                # remains admissible until its first following attack/rest or beat end.
+                if grid[sb, -1] != STOI["HOLD"]:
+                    failure_events[sb, -1] = max(1.0, failure_events[sb, -1])
+                elif not resolves_down(seg, snd, sb, se, nv - 1, pcs):
+                    decision = next((t for t in range(sb + 1, se) if grid[t, -1] != STOI["HOLD"]), se - 1)
+                    failure_events[decision, -1] = max(1.0, failure_events[decision, -1])
         if pcs and (pedals is None or pedals[bi] != 2):
             chord_beats += 1
             if ps[-1] >= 0:

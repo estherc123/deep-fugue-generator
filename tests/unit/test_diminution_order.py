@@ -43,3 +43,33 @@ def test_beat_cost_requires_real_resolution_and_exempts_pedal():
     assert cost() == 0
     grid[2, -1] = STOI["REST"]
     assert cost() == 25
+
+
+def test_future_failure_credit_follows_emission_order_and_musical_time():
+    from fugue_data.generator.rewards_hier import discounted_failure_costs
+
+    events = np.zeros((10, 3), dtype=np.float32)
+    events[5, 2] = 2  # bass is first at step 5
+    costs = discounted_failure_costs(events, [2, 0, 1], beat_steps=4)
+    assert costs[15] == 2
+    assert costs[3] == pytest.approx(1)
+    assert np.all(np.diff(costs[:16]) > 0)
+    assert np.all(costs[16:] == 0)
+    assert events.sum() == 2
+
+
+def test_pinned_attack_after_free_leap_has_no_legal_alternative():
+    from fugue_data.generator.rewards_hier import score_diminution_rollout
+
+    grid = np.full((8, 3), STOI["REST"])
+    grid[3, 2] = NOTE0 + 40 - MIDI_LO
+    grid[4, 2] = NOTE0 + 60 - MIDI_LO
+    fixed = np.zeros_like(grid, dtype=bool)
+    for first_fixed, second_fixed, expected in [(False, False, 1), (False, True, 2), (True, True, 0)]:
+        events = np.zeros_like(grid, dtype=np.float32)
+        fixed[3:5, 2] = [first_fixed, second_fixed]
+        score_diminution_rollout(grid, 1, 8, meter=(4, 4), tonic=0, mode="major",
+                                 bar_steps=16, beat_steps=4, keys=[(0, False)] * 8,
+                                 skel_tok=grid[::4], starts_b=np.array([0, 4]),
+                                 forced_mask=fixed, failure_events=events, last_voice=1)
+        assert events[4, 2] == expected
