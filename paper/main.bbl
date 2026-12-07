@@ -1,4 +1,4 @@
-\begin{thebibliography}{19}
+\begin{thebibliography}{22}
 \providecommand{\natexlab}[1]{#1}
 \providecommand{\url}[1]{\texttt{#1}}
 \expandafter\ifx\csname urlstyle\endcsname\relax
@@ -46,6 +46,14 @@ Ga{\"e}tan Hadjeres, Fran{\c{c}}ois Pachet, and Frank Nielsen.
 \newblock {DeepBach}: a steerable model for {Bach} chorales generation.
 \newblock In \emph{Proceedings of the 34th International Conference on Machine
   Learning (ICML)}, 2017.
+
+\bibitem[He et~al.(2026)He, Nan, Wang, Kang, Mo, Li, Pan, Li, Yu, and
+  Guan]{he2026symphonygen}
+Xuzheng He, Nan Nan, Zhilin Wang, Ziyue Kang, Zhuoru Mo, Ao~Li, Yu~Pan,
+  Xiaobing Li, Feng Yu, and Xiaohong Guan.
+\newblock {SymphonyGen}: 3d hierarchical orchestral generation with
+  controllable harmony skeleton.
+\newblock \emph{arXiv preprint arXiv:2604.25498}, 2026.
 
 \bibitem[Hentschel et~al.(2021)Hentschel, Neuwirth, and
   Rohrmeier]{hentschel2021dcml}
@@ -129,5 +137,21 @@ Zhihong Shao, Peiyi Wang, Qihao Zhu, Runxin Xu, Junxiao Song, Xiao Bi, Haowei
 \newblock {DeepSeekMath}: Pushing the limits of mathematical reasoning in open
   language models.
 \newblock \emph{arXiv preprint arXiv:2402.03300}, 2024.
+
+\bibitem[Wang et~al.(2025)Wang, Wu, Hu, Du, Peng, Huang, Fan, Li, Yu, and
+  Sun]{wang2025notagen}
+Yashan Wang, Shangda Wu, Jianhuai Hu, Xingjian Du, Yueqi Peng, Yongxin Huang,
+  Shuai Fan, Xiaobing Li, Feng Yu, and Maosong Sun.
+\newblock {NotaGen}: Advancing musicality in symbolic music generation with
+  large language model training paradigms.
+\newblock \emph{arXiv preprint arXiv:2502.18008}, 2025.
+
+\bibitem[Wu et~al.(2025)Wu, Guo, Yuan, Jiang, Doh, Xia, Nam, Li, Yu, and
+  Sun]{wu2025clamp3}
+Shangda Wu, Zhancheng Guo, Ruibin Yuan, Junyan Jiang, Seungheon Doh, Gus Xia,
+  Juhan Nam, Xiaobing Li, Feng Yu, and Maosong Sun.
+\newblock {CLaMP~3}: Universal music information retrieval across unaligned
+  modalities and unseen languages.
+\newblock \emph{arXiv preprint arXiv:2502.10362}, 2025.
 
 \end{thebibliography}

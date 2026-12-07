@@ -8,8 +8,8 @@
 Metric & Bach ref. & Single-stage (\texttt{v7t}) & Hier.\ v1 (HMM+SFT) & \textbf{Hier.\ v2 (Neural+GRPO)} \\
 \midrule
 \multicolumn{5}{l}{\textit{Counterpoint \& voice-leading rules (40 fugues; rates per 100 bars)}} \\
-Fugues with any forbidden break (total) & --            & 1 / 40 (1)    & 5 / 40 (8)    & 5 / 40 (\textbf{5}) \\
-\quad Par.\ 5th / bass cross / $>8$ve leap & --         & --            & 0 / 4 / 2     & \textbf{0 / 0 / 0} \\
+Fugues with any forbidden break (total)$^{[C]}$ & --            & 1 / 40 (1)    & 5 / 40 (8)    & 5 / 40 (\textbf{5}) \\
+\quad Par.\ 5th / bass cross / $>8$ve leap$^{[C]}$ & --         & --            & 0 / 4 / 2     & \textbf{0 / 0 / 0} \\
 Strong-beat dissonance                  & 30.6          & 12.7          & \textbf{34.8} & 37.8 \\
 Voice spacing $> 1$ octave              & 38.1          & 14.6          & 40.6          & \textbf{24.0} \\
 Cross-relations                         & 10.2          & 1.1           & 3.0           & \textbf{4.5} \\
@@ -35,14 +35,14 @@ Harmonic 2-chord ping-pong / fugue      & --            & --            & 0.85  
 Stepwise melodic motion                 & 71\%          & 65\%          & 80\%          & \textbf{76\%} \\
 Rhythm changes (consecutive notes)      & 33\%          & \textbf{27\%} & 56\%          & 55\% \\
 Active voices/beat (0 / 1 / 2 / 3+)     & 19 / 23 / 39 / 18\% & 9 / 33 / 46 / 13\% & 11 / 30 / 38 / 21\% & 4 / 27 / 42 / 26\% \\
-Fugues with exposition voice gaps       & 0\%           & --            & 35 / 40       & \textbf{0 / 40} \\
-Stretti / pedals / expo codettas (of 40)& --            & --            & 22 / 36 / 32  & \textbf{36 / 40 / 40} \\
+Fugues with exposition voice gaps$^{[C]}$       & 0\%           & --            & 35 / 40       & \textbf{0 / 40} \\
+Stretti / pedals / expo codettas (of 40)$^{[C]}$& --            & --            & 22 / 36 / 32  & \textbf{36 / 40 / 40} \\
 Zero-shift periodic loop score ($k=3..12$)& --          & --            & 2.48          & \textbf{1.88} \\
 Narrow 8-attack cage traps / fugue      & --            & --            & 11.55         & \textbf{2.98} \\
 Bar-to-bar pitch-band stasis            & 3.4\%$^*$     & --            & 6.4\%         & \textbf{5.3\%} \\
 \bottomrule
 \end{tabular}%
 }
-\caption{Quantitative comparison across 40 composed fugues on identical held-out subjects (10 subjects $\times$ 2 seeds $\times$ 2 samples; 2{,}223 bars for Hier.\ v2, 2{,}105 bars for Hier.\ v1, 1{,}797 bars for single-stage \texttt{v7t}). $^*$Measured on the four held-out Bach reference fugues.}
+\caption{Quantitative comparison across 40 composed fugues on identical held-out subjects (10 subjects $\times$ 2 seeds $\times$ 2 samples; 2{,}223 bars for Hier.\ v2, 2{,}105 bars for Hier.\ v1, 1{,}797 bars for internal single-stage \texttt{v7t}). $^{[C]}$Metrics directly enforced or guaranteed by construction (planner, hard masks, or post-hoc repair); see Tables~\ref{tab:raw_grpo}--\ref{tab:independent} for unmasked neural gains, component ablations, and independent non-reward metrics. $^*$Measured on the four held-out Bach reference fugues.}
 \label{tab:rules}
 \end{table}

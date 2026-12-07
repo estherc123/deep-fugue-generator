@@ -13,7 +13,7 @@
 \usepackage{hyperref}
 \hypersetup{colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black}
 
-\title{Planned Form, Learned Counterpoint:\\
+\title{Planned Form, Neuro-Symbolic Counterpoint:\\
 Hierarchical Generation of Complete Baroque Fugues}
 \author{Yuchen Cai\\Independent Researcher\\\texttt{yuchencai762@gmail.com}}
 \date{}
@@ -26,25 +26,29 @@ A fugue is one of the most constrained forms in Western music: a single subject 
 answered tonally, carried through related keys, developed in episodes and stretti, and surrounded at every
 moment by independent voices that obey the voice-leading practice of the Baroque. Neural music models
 imitate the surface of Bach's counterpoint for a few bars but do not sustain this form; rule-based
-systems sustain the form but write stiff counterpoint. We present a four-stage hierarchical generator
-that writes complete three- and four-voice fugues from a given subject. First, a calibrated probabilistic
-planner decides the macro form (exposition with codettas, tonal answer, key journey, vetted stretti,
-subject-scaled development episodes, hybrid polyphonic sequences, cadences and pedals). Second, a
-4.05M-parameter \emph{Bach Phrase Harmony Transformer} trained on a deduplicated corpus of 1{,}466
-J.S.\ Bach movements (752 unique BWVs, 14{,}551 phrases) generates whole-fugue chord progressions
+systems sustain the form but write stiff counterpoint. We present a four-stage neuro-symbolic hierarchical
+generator that writes complete three- and four-voice fugues from a monophonic subject alone. First, a
+calibrated probabilistic planner decides the macro form (exposition with codettas, tonal answer, key
+journey, vetted stretti, subject-scaled episodes, hybrid polyphonic sequences, cadences and pedals).
+Second, a 4.05M-parameter \emph{Bach Phrase Harmony Transformer} trained on a deduplicated corpus of
+1{,}466 J.S.\ Bach movements (752 unique BWVs, 14{,}551 phrases) generates whole-fugue chord progressions
 phrase-by-phrase with four-beat seam context, piece-wide key-change lookahead and pedal awareness,
-halving held-out harmony perplexity relative to a Baroque HMM (26.50 free / 13.72 subject-pinned vs.\
-53.00). Third, an 8.6M-parameter beat-skeleton Transformer and a 33.6M-parameter sixteenth-note
+halving held-out free-harmony perplexity relative to a Baroque HMM (26.50 free / 13.72 subject-pinned
+vs.\ 53.00). Third, an 8.6M-parameter beat-skeleton Transformer and a 33.6M-parameter sixteenth-note
 diminution Transformer (with two-bar anticipatory skeleton lookahead) are fine-tuned with Group Relative
-Policy Optimization (GRPO) against Bach-calibrated verifiable rewards covering counterpoint rules,
-harmonic tension, voice exits, zero-shift periodic loop suppression and bar-to-bar pitch-band drift.
-Decoding combines hard contrapuntal masks, dead-end backtracking, per-candidate polyphonic sequence
-transposition and bar-level best-of-$K$ selection. Across 40 held-out fugues (2{,}223 bars), the v2
-system improves beat-onset chord adherence from 78.5\% to 87.9\%, eliminates exposition voice gaps
-(35/40 $\rightarrow$ 0/40), cuts narrow melodic-cage traps by 3.9$\times$ (11.55 $\rightarrow$ 2.98 per
-fugue) and harmonic ping-pong by 2.1$\times$, and achieves zero parallel fifths, zero bass crossings and
-zero oversized leaps across all 2{,}223 bars (5 residual forbidden breaks total across 5/40 fugues, down
-from 8). Code, models and audio examples are public.
+Policy Optimization (GRPO) against Bach-calibrated verifiable rewards. Decoding combines hard contrapuntal
+masks, dead-end backtracking, per-candidate polyphonic sequence transposition, bar-level best-of-$K$
+selection, and minimal post-hoc repair (1.65 notes/fugue). We explicitly separate construction-enforced
+structural invariants (exact subject placement, 0/40 exposition gaps via rest masking, zero parallel
+fifths via hard masks) from learned neural gains via unmasked raw-policy SFT vs.\ GRPO tests (+162\%
+Stage~2 reward; $-49\%$ Stage~3 flow penalty without NLL degradation), four controlled pipeline ablations,
+and independent non-reward evaluation (pretrained CLaMP~3 symbolic similarity, four unoptimized
+distributional Jensen--Shannon divergences, and independent subject-restatement detection) against both
+our internal single-stage baseline (\texttt{v7t}) and the external 516M-parameter classical score model
+NotaGen-X. Across 40 held-out fugues, our v2 system sustains fugue form (6.05 subject entries/fugue vs.\
+2.70 for subject-prompted NotaGen-X) with near-zero forbidden rule breaks (0.09/100 bars vs.\ 119.9 for
+NotaGen-X), while independent metrics candidly expose an over-constraining trade-off in duration and
+dissonance distributions relative to less constrained models. Code, models and audio examples are public.
 \end{abstract}
 
 \section{Introduction}
@@ -81,8 +85,11 @@ backtracks out of local contrapuntal dead ends, and selects among parallel candi
         bar-to-bar pitch-band drift, voice-exit hygiene and upper-voice leap discipline—paired with
         dead-end backtracking and per-candidate polyphonic sequence decoding (Sections~\ref{sec:grpo}
         and~\ref{sec:decoding}).
-  \item An apples-to-apples 40-fugue evaluation against real Bach, a single-stage baseline, and our v1
-        HMM+SFT hierarchical system using identical analysis code (Section~\ref{sec:eval}).
+  \item Systematic attribution and independent evaluation: unmasked raw-policy SFT vs.\ GRPO tests,
+        four controlled component ablations ($-$GRPO, $-$Neural Harmony, $-$Search/Backtracking, $-$Repair)
+        on identical Stage~1 plans, and non-reward-aligned evaluation (CLaMP~3 symbolic embeddings, four
+        unoptimized distributional JS divergences, and subject-restatement detection) against both an
+        internal single-stage baseline and the external 516M-parameter NotaGen-X model (Section~\ref{sec:eval}).
 \end{itemize}
 
 \section{Related Work}
@@ -94,14 +101,34 @@ of Bach's own music; its form is borrowed rather than planned from a new subject
 \citep{herremans2017morpheus} constrain long-term repetition patterns and tension in an optimisation
 framework.
 
-\paragraph{Neural models of Bach and RL alignment.}
+\paragraph{Neural models of Bach, classical LLMs, and RL alignment.}
 DeepBach \citep{hadjeres2017deepbach}, BachBot \citep{liang2017bachbot} and Coconet
 \citep{huang2017coconet} generate convincing four-part chorales, a texture without subject entries,
 episodes or modulation plans. Music Transformer \citep{huang2019musictransformer} improves long-range
-coherence through relative attention but does not enforce form. Hierarchical generation guided by
-explicit structure has been explored for melody \citep{dai2021hierarchical}; we extend this paradigm to
-multi-voice counterpoint and combine supervised pretraining with GRPO \citep{shao2024grpo} on verifiable
-music-theoretic rewards.
+coherence through relative attention but does not enforce form. More recently, NotaGen
+\citep{wang2025notagen} scaled symbolic classical score generation to a 516M-parameter patch-level ABC
+Transformer trained with pretraining, fine-tuning, and CLaMP-DPO preference alignment using CLaMP~3
+\citep{wu2025clamp3}; we benchmark NotaGen-X directly on our held-out fugue subjects in
+Section~\ref{sec:independent}. Hierarchical generation guided by explicit structure has been explored for
+melody \citep{dai2021hierarchical}; we extend this paradigm to multi-voice counterpoint and combine
+supervised pretraining with GRPO \citep{shao2024grpo} on verifiable music-theoretic rewards.
+
+\paragraph{Concurrent hierarchical skeleton + GRPO work (SymphonyGen).}
+Most closely related to our v2 architecture is the concurrent work SymphonyGen \citep{he2026symphonygen},
+which independently converges on a striking three-pillar recipe for symbolic polyphonic generation:
+(i)~a beat-quantised multi-pitch \emph{harmony skeleton} (short-score) separating harmonic structure from
+surface realisation, (ii)~GRPO reinforcement learning post-training, and (iii)~dissonance-averse
+constrained sampling at inference. The two systems differ fundamentally in musical domain, granularity,
+reward design, and decoding: SymphonyGen targets contemporary cinematic orchestral arranging with a
+unified 3D cascading decoder, single-stage GRPO against a learned perceptual reward (CLaMP~3 cosine
+similarity to a reference audio centroid), and soft logit penalties separating harmonic from non-harmonic
+tones. By contrast, our system targets strict Baroque fugue form and independent voice-leading invariants
+from a single subject, introducing a dedicated Stage~1.5 functional harmony Transformer (433 chord/inversion
+states with seam context and key-change lookahead), two-stage GRPO against verifiable symbolic
+music-theory rewards (exact counterpoint rules, zero-shift periodic loops, and pitch-band drift), two-bar
+anticipatory skeleton interleaving, hard contrapuntal masks, dead-end backtracking, and per-candidate
+diatonic sequence transposition. Because our pipeline never optimises CLaMP~3, we can use CLaMP~3 itself
+as a leak-free external evaluator in Section~\ref{sec:independent}.
 
 \paragraph{Fugue and harmonic analysis.}
 Giraud et al.\ \citep{giraud2015fugue} detect subjects, countersubjects, cadences and pedals in Bach's
@@ -296,42 +323,130 @@ plan/skeleton conditioning.}
 \label{tab:ppl}
 \end{table}
 
-\subsection{Forty-fugue benchmark relative to Bach and v1}
+\subsection{Baselines and forty-fugue benchmark}
 
-We compose 40 fugues on the exact same ten held-out subjects as v1 (five WTC fugues and five organ
-fugues, including BWV~533 and BWV~543; 2 seeds $\times$ 2 samples each), totalling 2{,}223 bars for v2,
-2{,}105 bars for v1, and 1{,}797 bars for the DPO-tuned single-stage baseline \texttt{v7t}
-\citep{rafailov2023dpo}. Every metric is computed by identical code.
+We evaluate on the exact same ten held-out subjects as v1 (six WTC fugues and four organ fugues, including
+BWV~533 and BWV~543; 2 seeds $\times$ 2 samples = 40 fugues, totalling 2{,}223 bars for Hier.\ v2 and
+2{,}105 bars for Hier.\ v1) against two clearly distinguished baselines:
+\begin{itemize}
+  \item \textbf{Internal single-stage baseline (\texttt{v7t}, 33.0M params):} our own non-hierarchical
+        sixteenth-note autoregressive Transformer ($d=512$, 10 layers, 8 heads, context 2048) trained on
+        the same Baroque corpus by SFT (best validation perplexity 1.514) and offline DPO
+        \citep{rafailov2023dpo}, decoded with the same Stage~1 form planner, legacy HMM harmony,
+        $K=8$ bar selection, and hard contrapuntal masks (40 fugues, 1{,}797 bars).
+  \item \textbf{External SOTA baseline (NotaGen-X \citep{wang2025notagen}, 516M params):} the public
+        pretrain--finetune--CLaMP-DPO classical score Transformer, evaluated under its official decoding
+        settings ($\text{top-}k=9$, $\text{top-}p=0.9$, $T=1.2$) in two modes: (a)~\emph{Subject-Prompted}
+        (20 fugue continuations, 2 per each of our 10 held-out subjects encoded in NotaGen's native
+        \texttt{L:1/8} interleaved ABC format with key-signature-aware spelling), and (b)~\emph{Native
+        Bach Keyboard} (20 complete scores from NotaGen's official \texttt{\%Baroque / \%Bach, Johann
+        Sebastian / \%Keyboard} prompt). All NotaGen ABC outputs are converted via its bundled
+        \texttt{abc2xml.py} and \texttt{music21} (100\% parse success across 40/40 pieces).
+\end{itemize}
 
 \input{results_table}
 
-Table~\ref{tab:rules} highlights five clear improvements from v1 to v2 alongside honest remaining gaps:
+Table~\ref{tab:rules} summarises the 40-fugue progression from v1 to v2. Crucially, we mark metrics
+enforced directly by construction with $^{[C]}$: exposition voice gaps drop from 35/40 to \textbf{0/40}
+because \textsc{rest} is masked during the exposition, parallel fifths stay at \textbf{0/2{,}223 bars}
+because of hard decoding masks, and stretti/pedals/codettas reflect Stage~1 planner guarantees. Alongside
+these structural invariants, v2 lifts beat-onset chord adherence to Stage~1.5's plan by +9.4 points
+(\textbf{78.5\% $\rightarrow$ 87.9\%}), cuts harmonic ping-pong by 53\% (\textbf{0.85 $\rightarrow$ 0.40}),
+reduces beat semitone clashes to \textbf{0.1\%} (\textbf{0.0\%} $\ge$ quarter), lowers upper-voice spacing
+violations by 41\% (\textbf{40.6 $\rightarrow$ 24.0}), and cuts narrow 8-attack cage traps by
+\textbf{3.9$\times$} (\textbf{11.55 $\rightarrow$ 2.98}) and zero-shift loops by 24\% (\textbf{2.48
+$\rightarrow$ 1.88}). Because many of these metrics align with our rewards and decoding constraints, the
+following three subsections isolate pure neural learning, ablate each pipeline component, and evaluate on
+independent non-reward criteria.
+
+\subsection{Isolating pure GRPO gains (unmasked raw policies)}
+\label{sec:raw_grpo}
+
+To test what GRPO learns without any masks, logit biases, search, backtracking, or repair, we roll out
+completely unmasked continuations ($K=1$, $T=0.85$, $\text{top-}p=0.95$) on all 10 held-out test fugues
+(30 prompts $\times\,G=4 = 120$ trajectories per stage). Table~\ref{tab:raw_grpo} shows two clear findings:
+(1)~pure neural GRPO produces large, genuine out-of-sample gains—Stage~2 total reward jumps \textbf{+162\%}
+($0.456 \rightarrow 1.192$, improving rules $+38\%$, harmony error $-31\%$, flow $+71\%$, and activity
+$+67\%$) with minimal NLL drift ($1.197 \rightarrow 1.284$), while Stage~3 reduces the zero-shift
+loop/stasis flow penalty by \textbf{49\%} ($-0.407 \rightarrow -0.208$) and slightly \emph{improves}
+held-out Bach NLL ($0.406 \rightarrow 0.402$); (2)~nevertheless, even after GRPO, an unconstrained
+sixteenth-note Transformer still commits \textbf{64.2 forbidden breaks per 100 bars} (including 13.8
+parallel fifths and 22.7 parallel octaves). This empirically justifies why a neuro-symbolic hybrid is
+necessary: RL improves melodic flow and harmonic alignment, whereas zero-violation voice leading requires
+explicit decoding constraints.
+
+\input{ablation_tables}
+
+\subsection{Controlled pipeline component ablations}
+\label{sec:ablations}
+
+Table~\ref{tab:ablations} holds Stage~1 form plans completely fixed across 20 fugues (all 10 held-out
+subjects $\times$ seed~1 $\times$ 2 samples, 1{,}070 bars each) and removes one v2 component at a time,
+scored with a single unified evaluator (filtering forced subject notes):
 \begin{itemize}
-  \item \textbf{Harmonic fidelity and cleanliness.} Beat-onset adherence to Stage~1.5's planned chords
-        jumps by +9.4 percentage points (\textbf{78.5\% $\rightarrow$ 87.9\%}), harmonic two-chord
-        ping-pong drops by 53\% (\textbf{0.85 $\rightarrow$ 0.40} per fugue), beat semitone clashes fall
-        from 1.4\% to \textbf{0.1\%} (9 of 7{,}004 beats), and sustained harsh quarter-note clashes drop
-        to \textbf{0.0\%}.
-  \item \textbf{Counterpoint safety.} Total forbidden breaks across 2{,}223 bars fall from 8 to
-        \textbf{5} (0.125 per fugue), with \textbf{zero parallel fifths, zero bass crossings, and zero
-        oversized leaps} (the 5 residual breaks are 2 range edge hits, 2 parallel octaves and 1 doubled
-        leading tone). Upper-voice spacing violations drop 41\% (\textbf{40.6 $\rightarrow$ 24.0} per 100
-        bars), and step resolution of dissonances rises to \textbf{81\% / 80\%} (3v / 4v).
-  \item \textbf{Baroque form completeness.} Mid-exposition voice dropouts are completely eliminated
-        (\textbf{35/40 $\rightarrow$ 0/40} fugues); every fugue now includes an exposition codetta
-        (\textbf{40/40}), pedal point (\textbf{40/40}) and polyphonic sequences (\textbf{40/40}), and
-        vetted stretti increase from 22/40 to \textbf{36/40} (skipping only BWV~543, whose five-bar
-        subject admits no clash-free stretto in Bach's original either).
-  \item \textbf{Melodic flow and anti-oscillation.} GRPO alignment and anti-loop decoding cut narrow
-        8-attack cage traps by \textbf{3.9$\times$} (\textbf{11.55 $\rightarrow$ 2.98} per fugue), reduce
-        zero-shift periodic loops by 24\% (\textbf{2.48 $\rightarrow$ 1.88}), lower bar-to-bar pitch-band
-        stasis (\textbf{6.4\% $\rightarrow$ 5.3\%}), and pull free-voice stepwise motion closer to Bach
-        (\textbf{80\% $\rightarrow$ 76\%} vs.\ Bach's 71\%).
-  \item \textbf{Remaining trade-offs.} Compared to Bach, v2 still exhibits higher consecutive-beat fifths
-        (9.0/9.8 vs.\ 3.2/5.3 per 100 bars), slightly higher strong-beat dissonance (37.8 vs.\ 30.6),
-        lower tritone beat share (11\% vs.\ 21\%), higher consecutive-note rhythm changes (55\% vs.\ 33\%),
-        and denser post-exposition activity (0-active beats at 4\% vs.\ 19\% across full pieces, reflecting
-        our anti-freeze motor-rhythm bias).
+  \item \textbf{Removing search \& backtracking ($K{=}1$)} causes the largest single pipeline drop:
+        independent CLaMP~3 similarity falls ($0.7849 \rightarrow 0.7736$), forbidden breaks appear
+        (including parallel fifths), beat semitones jump $2.4\times$ ($0.16\% \rightarrow 0.38\%$),
+        cross-relations double ($2.8 \rightarrow 5.7$/100b), loops rise $+30\%$ ($22.3 \rightarrow 29.0$),
+        narrow cages rise $+49\%$ ($9.95 \rightarrow 14.85$), and repair edits more than double
+        ($1.75 \rightarrow 4.00$/fugue).
+  \item \textbf{Removing post-hoc repair} confirms the exact division of labour between masks and repair:
+        parallel fifths remain \textbf{0.00/100b} (guaranteed by hard masks alone) and CLaMP~3 is unchanged
+        ($0.7856$), while residual forbidden breaks rise from $0.00$ to \textbf{2.52/100b} (mostly parallel
+        octaves $0.47$, hidden outer fifths $0.28$, augmented seconds, and doubled leading tones; clean
+        fugues drop $100\% \rightarrow 30\%$). Thus the 1.75-note/fugue repair pass cleans rare edge cases
+        without distorting the musical distribution.
+  \item \textbf{Removing GRPO (reverting Stages~2 \& 3 to SFT)} inside the full constrained pipeline lowers
+        independent CLaMP~3 similarity ($0.7849 \rightarrow 0.7771$), worsens duration JS divergence
+        ($0.0433 \rightarrow 0.0484$), increases dead-end backtracks by 25\% ($3.35 \rightarrow 4.20$/fugue),
+        and worsens spacing ($20.6 \rightarrow 24.4$), cross-relations ($2.8 \rightarrow 3.4$), and beat
+        semitones ($0.16\% \rightarrow 0.22\%$). At the same time, $K=8$ search absorbs much of SFT's
+        unmasked loop/cage deficit, and SFT exhibits lower strong-beat dissonance warnings ($25.9$ vs.\
+        $31.6$) because Stage~2 GRPO generates more suspension-rich skeletons.
+  \item \textbf{Removing Stage~1.5 neural harmony (reverting to HMM)} drops beat chord adherence
+        ($82.5\% \rightarrow 80.3\%$), increases dead-end backtracks ($3.35 \rightarrow 4.35$), repairs
+        ($1.75 \rightarrow 2.10$), cross-relations ($2.8 \rightarrow 4.2$), and beat semitones
+        ($0.16\% \rightarrow 0.22\%$) on top of $2$--$4\times$ worse held-out harmony perplexity
+        (Table~\ref{tab:ppl}), while keeping slightly lower mean JS divergence ($0.0268$).
+\end{itemize}
+
+\subsection{Independent non-reward evaluation and external SOTA baseline}
+\label{sec:independent}
+
+To evaluate musicality without reward leakage, Table~\ref{tab:independent} compares all systems against
+all 48 real Bach WTC fugues on metrics that were \emph{never} used in our rewards or masks:
+(1)~pretrained \textbf{CLaMP~3} (symbolic C2 model \citep{wu2025clamp3}) cosine similarity to the Real Bach
+WTC centroid—using uniformly serialised 16th-note MIDI across all systems to eliminate MIDI-metadata
+confounders; (2)~four \textbf{unoptimized distributional Jensen--Shannon divergences} vs.\ Real Bach WTC
+(signed melodic intervals $-12\dots+12$, note durations in sixteenths, vertical pairwise pitch-class
+interval classes $0\dots6$, and bar-level pairwise voice onset-synchrony Jaccard); and (3)~an
+\textbf{independent pitch-interval subject-restatement detector} (matching the subject's opening 6--8
+intervals with tonal-answer tolerance).
+
+The results reveal three concrete, honest insights:
+\begin{itemize}
+  \item \textbf{External SOTA NotaGen-X vs.\ ours:} Despite $11\times$ more parameters (516M vs.\ 46M)
+        and having been RL-trained with CLaMP-DPO (giving it a direct advantage on CLaMP~3), subject-prompted
+        NotaGen-X fails to sustain fugue form—averaging only \textbf{2.70 subject entries/fugue} with just
+        \textbf{45\%} completing even a basic three-voice exposition (vs.\ Bach's 7.17 / 100\% and Hier.\
+        v2's 6.05)—and commits \textbf{119.9 forbidden counterpoint breaks per 100 bars} (21.4 parallel
+        fifths, 37.9 parallel octaves, 0\% clean fugues; 79.0/100b in native Bach keyboard mode), with
+        more homophonic voice synchrony (0.436--0.448 vs.\ Bach's 0.371). On CLaMP~3, Hier.\ v2
+        (0.785 seed-1 / 0.779 full) matches NotaGen-X Native (0.784) at $11\times$ smaller scale while
+        trailing NotaGen-X Subject (0.831).
+  \item \textbf{Exposing an over-constraining trade-off in Hier.\ v2:} Crucially, the independent metrics
+        are \emph{not} monotonic with our rule metrics and expose a real stylistic cost of v2's heavy
+        decoding constraints. Both our internal \texttt{v7t} (CLaMP~3 \textbf{0.8718}, Mean JS
+        \textbf{0.0110}) and Hier.\ v1 (CLaMP~3 0.7931, Mean JS 0.0153) sit closer to Bach's raw note
+        durations ($\text{JS}_{\text{dur}}=0.0065/0.0081$) and authentic dissonance rate (beat semitones
+        4.37\%/2.27\% vs.\ Bach's 5.26\%) than Hier.\ v2 ($\text{JS}_{\text{dur}}=0.0418$, beat semitones
+        0.12\%, CLaMP~3 0.7791). Our v2 anti-freeze motor-rhythm pressure and near-total suppression of
+        beat-onset dissonances make outputs cleaner and more active to the ear, but measurably shift the
+        duration, onset-synchrony (0.291 vs.\ Bach's 0.371), and sonority distributions away from Bach.
+  \item \textbf{Within-v2 neural ranking:} Holding decoding constraints constant (Table~\ref{tab:ablations}),
+        Full Hier.\ v2 outperforms both $-$GRPO ($0.7849$ vs.\ $0.7771$) and $-$Search/BT ($0.7736$) on
+        independent CLaMP~3 similarity, confirming that GRPO and search improve Bach-likeness even on an
+        external perceptual encoder never seen during training.
 \end{itemize}
 
 \subsection{Case study}
@@ -358,11 +473,18 @@ unoutlined notes are generated by Stages~2--3. (a)~Exposition with tonal answer 
   \item \textbf{No blind listening study yet.} All quantitative results are symbolic; although iterative
         expert listening guided every upgrade from v1 to v2, a formal blind listening evaluation against
         real Bach and baselines remains necessary before making perceptual quality claims.
-  \item \textbf{Decoder constraints vs.\ pure model learning.} Even with GRPO fine-tuning, hard masks,
-        backtracking and repair enforce many strict rules by construction. Per-component ablations
-        isolating Stage~1.5 neural harmony, GRPO, backtracking and masks independently are an important
-        next step.
-  \item \textbf{Remaining stylistic gaps} (Table~\ref{tab:rules}): consecutive-beat fifths (9.0/9.8),
+  \item \textbf{Over-constraining trade-off exposed by independent metrics.} While hard masks, motor-rhythm
+        pressure, and near-0\% beat-semitone guards eliminate obvious glitches, Table~\ref{tab:independent}
+        shows they push v2's duration ($\text{JS}_{\text{dur}}=0.0418$) and onset-synchrony ($0.291$ vs.\
+        Bach's $0.371$) distributions further from Bach than \texttt{v7t} and Hier.\ v1, lowering CLaMP~3
+        similarity ($0.779$ vs.\ $0.793/0.872$). Relaxing over-aggressive rhythmic/dissonance constraints
+        toward Bach's authentic distributions (e.g., permitting prepared beat dissonances and natural
+        breathing rests) is a clear priority for v3.
+  \item \textbf{Construction vs.\ learning balance.} Our ablations (Tables~\ref{tab:raw_grpo}--\ref{tab:ablations})
+        confirm that $K=8$ search/backtracking, hard masks, and 1.75-note/fugue post-hoc repair carry a
+        substantial share of strict rule compliance, while GRPO primarily improves raw-policy quality,
+        reduces dead-end backtracking, and lifts CLaMP~3 similarity within the constrained pipeline.
+  \item \textbf{Remaining local stylistic gaps} (Table~\ref{tab:rules}): consecutive-beat fifths (9.0/9.8),
         rhythm change rate (55\% vs.\ Bach's 33\%), tritone tension density (11\% vs.\ 21\%), occasional
         same-voice chromatic inflections within minor-key dominant chords, and 5 residual forbidden breaks
         across 2{,}223 bars.
@@ -376,13 +498,16 @@ unoutlined notes are generated by Stages~2--3. (a)~Exposition with tonal answer 
 Separating the macro architecture of a fugue from its harmonic progression, beat skeleton and
 sixteenth-note surface allows each level to use the right tool: a calibrated form planner for exact
 structural invariants, a dedicated Bach Phrase Harmony Transformer trained on 1{,}466 Bach movements for
-idiomatic modulations and cadences, GRPO-aligned counterpoint Transformers for singing voice-leading and
-anti-oscillation flow, and backtracking-enabled constrained decoding for strict Baroque rule compliance.
-Across 40 held-out fugues, these upgrades lift chord adherence to 87.9\%, eliminate exposition voice
-dropouts, slash melodic cage trapping by 3.9$\times$, and reliably realise Baroque codettas, sequences,
-stretti and pedals with zero parallel fifths, bass crossings or oversized leaps across 2{,}223 bars.
-Next steps are a blind listening study, systematic stage-by-stage ablations, and joint RL alignment of
-Stage~1.5 harmony with counterpoint.
+idiomatic modulations and cadences, GRPO-aligned counterpoint Transformers for improved raw-policy
+voice-leading and flow, and constrained backtracking decoding for strict Baroque rule compliance.
+Systematic raw-policy tests, controlled ablations, and independent non-reward evaluations against real
+Bach, internal \texttt{v7t}, and external 516M-parameter NotaGen-X clarify both our strengths—complete
+fugue form (6.05 subject entries/fugue vs.\ 2.70 for NotaGen-X) with near-zero forbidden breaks
+(0.09/100 bars vs.\ 119.9) and pure neural GRPO gains (+162\% Stage~2 reward, $-49\%$ Stage~3 flow
+penalty)—and our honest limitations, notably the duration/dissonance distribution shift caused by
+heavy v2 decoding constraints. Next steps are calibrating decoding constraints back toward Bach's
+authentic rhythmic and dissonance distributions, conducting a formal blind listening study, and jointly
+RL-aligning Stage~1.5 harmony with counterpoint.
 
 \paragraph{Availability.} Code, trained models and audio examples:
 \url{https://github.com/estherc123/deep-fugue-generator}.

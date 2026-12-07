@@ -43,7 +43,7 @@ ROOT = Path(__file__).resolve().parents[3]
 def _save_outputs(out: Path, name: str, p: dict, grids: np.ndarray,
                   skels: list[tuple[np.ndarray, np.ndarray]], prompt: int,
                   reference: np.ndarray | None, extra_meta: dict,
-                  plan_text: str):
+                  plan_text: str, do_repair: bool = True):
     out.mkdir(parents=True, exist_ok=True)
     n = int(p["n_steps"])
     tonic, mode = int(p["tonic"]), p["mode"]
@@ -62,9 +62,12 @@ def _save_outputs(out: Path, name: str, p: dict, grids: np.ndarray,
     chords_arr = p.get("chord")
     bsteps = int(bd["beat_steps"])
     for k in range(len(grids)):
-        g2, ch = repair(grids[k], fixed, kw, bar_steps, start=prompt,
-                        final_from=fc.get("from"), final_pcs=fc.get("pcs"), bass_pcs=fc.get("bass"),
-                        chords=chords_arr, beat_steps=bsteps)
+        if do_repair:
+            g2, ch = repair(grids[k], fixed, kw, bar_steps, start=prompt,
+                            final_from=fc.get("from"), final_pcs=fc.get("pcs"), bass_pcs=fc.get("bass"),
+                            chords=chords_arr, beat_steps=bsteps)
+        else:
+            g2, ch = grids[k], 0
         grids[k] = g2
         repaired.append(ch)
         sc = grid_to_score(g2, f"{name}:gen{k + 1}")
@@ -206,6 +209,7 @@ def compose_hierarchical(args):
          "varied_motives": args.varied_motives, "motif_log": p.get("motif_log", []),
          "skel_stats": sstats, "dim_stats": dstats_all},
         describe(p["form"]) + "\n",
+        do_repair=not args.no_repair,
     )
     print(out_root / name)
     print(describe(p["form"]))
@@ -250,6 +254,8 @@ def main(argv=None) -> int:
     ap.add_argument("--phrase-select", type=int, default=8)
     ap.add_argument("--bar-select", type=int, default=8)
     ap.add_argument("--skel-adherence", type=float, default=1.5)
+    ap.add_argument("--no-repair", action="store_true",
+                    help="Skip post-hoc repair pass (for ablation studies)")
     ap.add_argument("--name", default=None)
     ap.add_argument("--out", default="data/review/smoke_hier")
     args = ap.parse_args(argv)
