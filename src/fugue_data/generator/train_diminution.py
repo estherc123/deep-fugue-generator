@@ -29,22 +29,23 @@ from .encode import (MIDI_HI, MIDI_LO, NOTE0, SEG, STOI, VOCAB, load_corpus,
                      prefix_tokens)
 from .model_diminution import (CUR_FEATURES, NEXT_FEATURES, SEG_SKEL,
                                DiminutionGenerator)
-from .skeleton import N_ATTRS, N_NOTES, piece_beat_data
+from .skeleton import N_ATTRS, N_NOTES, diminution_order, piece_beat_data
 from .train import _data_hash, _git_sha, _repo_root, _shift_ok
 
 
-def _bar_skel_chunk(p: dict, bd: dict, bar_idx: int, plan: bool):
+def _bar_skel_chunk(p: dict, bd: dict, bar_idx: int, plan: bool, voice_order="top_down"):
     """Build [SKEL bar bar_idx] chunk: (tok, attr, cur_f, next_f, loss)."""
     b0, b1 = bd["bar_beats"][bar_idx]
     nb = b1 - b0
     nv = int(p["nv"])
+    order = diminution_order(nv, voice_order)
     L = nb * nv
-    tok = bd["skel_tok"][b0:b1].reshape(-1).astype(np.int64)
-    attr = bd["skel_attr"][b0:b1].reshape(-1).astype(np.int64)
+    tok = bd["skel_tok"][b0:b1, order].reshape(-1).astype(np.int64)
+    attr = bd["skel_attr"][b0:b1, order].reshape(-1).astype(np.int64)
 
     cur_f = {
         "seg": np.full(L, SEG_SKEL, dtype=np.int64),
-        "voice": np.tile(np.arange(1, nv + 1, dtype=np.int64), nb),
+        "voice": np.tile(np.array(order) + 1, nb),
         "bar": np.repeat(bd["feats_b"]["bar"][b0:b1], nv),
         "beat": np.repeat(bd["feats_b"]["beat"][b0:b1], nv),
         "sub": np.zeros(L, dtype=np.int64),
@@ -57,25 +58,26 @@ def _bar_skel_chunk(p: dict, bd: dict, bar_idx: int, plan: bool):
     if plan:
         next_f["key"][:] = np.repeat(bd["feats_b"]["key"][b0:b1], nv)
         if p.get("has_plan"):
-            next_f["role"][:] = bd["role_b"][b0:b1].reshape(-1)
+            next_f["role"][:] = bd["role_b"][b0:b1, order].reshape(-1)
     loss = np.zeros(L, dtype=bool)
     return tok, attr, cur_f, next_f, loss
 
 
-def _bar_music_chunk(p: dict, bd: dict, bar_idx: int, plan: bool):
+def _bar_music_chunk(p: dict, bd: dict, bar_idx: int, plan: bool, voice_order="top_down"):
     """Build [MUSIC bar bar_idx] chunk: (tok, attr, cur_f, next_f, loss)."""
     b0, b1 = bd["bar_beats"][bar_idx]
     s0 = int(bd["starts"][b0])
     s1 = int(bd["ends"][b1 - 1])
     ns = s1 - s0
     nv = int(p["nv"])
+    order = diminution_order(nv, voice_order)
     L = ns * nv
-    tok = p["grid"][s0:s1].reshape(-1).astype(np.int64)
+    tok = p["grid"][s0:s1, order].reshape(-1).astype(np.int64)
     attr = np.zeros(L, dtype=np.int64)
 
     cur_f = {
         "seg": np.full(L, SEG["music"], dtype=np.int64),
-        "voice": np.tile(np.arange(1, nv + 1, dtype=np.int64), ns),
+        "voice": np.tile(np.array(order) + 1, ns),
         "bar": np.repeat(p["feats"]["bar"][s0:s1].astype(np.int64), nv),
         "beat": np.repeat(p["feats"]["beat"][s0:s1].astype(np.int64), nv),
         "sub": np.repeat(p["feats"]["sub"][s0:s1].astype(np.int64), nv),
@@ -94,9 +96,9 @@ def _bar_music_chunk(p: dict, bd: dict, bar_idx: int, plan: bool):
             for k in ("to_cad", "cad_key", "pedal"):
                 next_f[k][:] = np.repeat(p[k][s0:s1].astype(np.int64), nv)
     if plan and p.get("has_plan"):
-        next_f["role"][:] = p["role"][s0:s1].reshape(-1).astype(np.int64)
-        next_f["pnote"][:] = p["pnote"][s0:s1].reshape(-1).astype(np.int64)
-        next_f["epc"][:] = p["epc"][s0:s1].reshape(-1).astype(np.int64)
+        next_f["role"][:] = p["role"][s0:s1, order].reshape(-1).astype(np.int64)
+        next_f["pnote"][:] = p["pnote"][s0:s1, order].reshape(-1).astype(np.int64)
+        next_f["epc"][:] = p["epc"][s0:s1, order].reshape(-1).astype(np.int64)
         for k in ("to_cad", "cad_key", "pedal"):
             next_f[k][:] = np.repeat(p[k][s0:s1].astype(np.int64), nv)
     loss = np.ones(L, dtype=bool)
@@ -105,7 +107,7 @@ def _bar_music_chunk(p: dict, bd: dict, bar_idx: int, plan: bool):
 
 def build_diminution_sequence(p: dict, bd: dict, start_bar: int, ctx: int,
                               shift: int, use_skel: bool = True,
-                              plan: bool = True):
+                              plan: bool = True, voice_order="top_down"):
     """Build interleaved [PREFIX] + [SKEL k] [SKEL k+1] [MUSIC k] ... sequence.
 
     Returns (seq, seq_attr, cur_feats, next_feats, loss_mask, bars_consumed).
@@ -140,7 +142,7 @@ def build_diminution_sequence(p: dict, bd: dict, start_bar: int, ctx: int,
 
     # Emit [SKEL start_bar] first so bar start_bar sees its own skeleton + next bar's skeleton
     if use_skel and start_bar < n_bars:
-        ch = _bar_skel_chunk(p, bd, start_bar, plan)
+        ch = _bar_skel_chunk(p, bd, start_bar, plan, voice_order)
         if total + len(ch[0]) <= max_len:
             chunks.append(ch)
             total += len(ch[0])
@@ -149,12 +151,12 @@ def build_diminution_sequence(p: dict, bd: dict, start_bar: int, ctx: int,
     for k in range(start_bar, n_bars):
         # 1-bar lookahead skeleton
         if use_skel and k + 1 < n_bars:
-            ch_s = _bar_skel_chunk(p, bd, k + 1, plan)
+            ch_s = _bar_skel_chunk(p, bd, k + 1, plan, voice_order)
             if total + len(ch_s[0]) > max_len:
                 break
             chunks.append(ch_s)
             total += len(ch_s[0])
-        ch_m = _bar_music_chunk(p, bd, k, plan)
+        ch_m = _bar_music_chunk(p, bd, k, plan, voice_order)
         if total + len(ch_m[0]) > max_len:
             # Partial bar only if zero bars fit so far (very long bar edge case)
             if bars_done == 0:
@@ -229,7 +231,7 @@ def evaluate_dim(model, pairs, ctx: int, dev: str, use_skel: bool = True,
         n_bars = len(bd["bar_beats"])
         while k < n_bars:
             seq, attr, cf, nf, loss, done = build_diminution_sequence(
-                p, bd, k, ctx, 0, use_skel=use_skel, plan=plan
+                p, bd, k, ctx, 0, use_skel=use_skel, plan=plan, voice_order=model.voice_order
             )
             if free_only:
                 loss = loss & (nf["pnote"] == 0)
@@ -273,6 +275,7 @@ def train_diminution(cfg: dict, root: Path | None = None) -> dict:
     ctx = m["ctx"]
     model = DiminutionGenerator(len(VOCAB), m["d"], m["layers"], m["heads"],
                                 ctx, m["dropout"]).to(dev)
+    model.voice_order = cfg.get("voice_order", "top_down")
     params = sum(p.numel() for p in model.parameters())
     o = cfg["optim"]
     opt = torch.optim.AdamW(model.parameters(), lr=o["lr"], betas=(0.9, 0.95),
@@ -296,7 +299,7 @@ def train_diminution(cfg: dict, root: Path | None = None) -> dict:
         print(json.dumps(rec), flush=True)
 
     emit({
-        "event": "start", "stage": "diminution_v1", "params": params, "device": dev,
+        "event": "start", "stage": out.stem, "params": params, "device": dev,
         "gpu": torch.cuda.get_device_name(0) if dev == "cuda" else None,
         "train_music_tokens": int(sum(p["n_steps"] * p["nv"] for p, _ in tr)),
         "pieces": {k: len(v) for k, v in by.items()}, "config": cfg,
@@ -319,7 +322,7 @@ def train_diminution(cfg: dict, root: Path | None = None) -> dict:
             use_skel = rng.random() >= cfg.get("skel_dropout", 0.08)
             plan = rng.random() >= cfg.get("plan_dropout", 0.15)
             items.append(build_diminution_sequence(p, bd, start_bar, ctx, shift,
-                                                   use_skel=use_skel, plan=plan))
+                                                   use_skel=use_skel, plan=plan, voice_order=model.voice_order))
 
         x, xa, cfx, nfx, y = collate_dim(items, ctx, dev)
         for g in opt.param_groups:

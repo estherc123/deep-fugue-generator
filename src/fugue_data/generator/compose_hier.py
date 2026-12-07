@@ -65,7 +65,8 @@ def _save_outputs(out: Path, name: str, p: dict, grids: np.ndarray,
         if do_repair:
             g2, ch = repair(grids[k], fixed, kw, bar_steps, start=prompt,
                             final_from=fc.get("from"), final_pcs=fc.get("pcs"), bass_pcs=fc.get("bass"),
-                            chords=chords_arr, beat_steps=bsteps)
+                            chords=chords_arr, beat_steps=bsteps, pedal=p.get("pedal"),
+                            beat_ends=dict(zip(bd["starts"], bd["ends"])))
         else:
             g2, ch = grids[k], 0
         grids[k] = g2
@@ -90,6 +91,8 @@ def _save_outputs(out: Path, name: str, p: dict, grids: np.ndarray,
         "prompt_steps": prompt, "n_steps": n,
         "key": [int(x) for x in p["key"]],
         "chord": [int(x) for x in p["chord"]] if "chord" in p else [1] * n,
+        "beat_starts": bd["starts"].tolist(),
+        "pedal": p["pedal"].tolist() if "pedal" in p else None,
         "final_chord": {k: (sorted(v) if isinstance(v, set) else v) for k, v in fc.items()},
         "cadences": p["form"].get("cadences", []) if p.get("form") else [],
         "climax_step": (p.get("climax") or {}).get("step"),

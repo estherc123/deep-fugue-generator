@@ -12,6 +12,7 @@ from __future__ import annotations
 import numpy as np
 
 from .bach_rules import FORBIDDEN, check, sounding
+from .beat_harmony import chord_pcs, resolves_down
 from .encode import MIDI_LO, NOTE0, STOI
 from .labels import QUAL_NAMES, QUALS
 from .skeleton import N_NOTES
@@ -420,6 +421,8 @@ def score_diminution_rollout(
     forced_mask: np.ndarray | None = None,
     weights: dict[str, float] | None = None,
     extra_fn=None,
+    chords=None,
+    pedals=None,
 ) -> tuple[float, dict[str, float]]:
     """Score rolled-out 16th-note window [s0, s1) stitched onto context [0, s0)."""
     w = weights or DEFAULT_DIM_WEIGHTS
@@ -450,6 +453,8 @@ def score_diminution_rollout(
     skel_hit = 0
     tri_skel = 0
     tri_gen = 0
+    harmony_reward = 0.0
+    chord_beats = 0
     tot_beats = 0
     ook_cnt = 0
     free_att = 0
@@ -469,6 +474,17 @@ def score_diminution_rollout(
         se = min(s1, sb + beat_steps)
         tot_beats += 1
         ps = [int(snd[sb, v]) for v in range(nv)]
+        pcs = chord_pcs(chords[bi], tonic) if chords is not None else None
+        if pcs and (pedals is None or pedals[bi] != 2):
+            chord_beats += 1
+            if ps[-1] >= 0:
+                good_bass = ps[-1] % 12 in pcs or resolves_down(seg, snd, sb, se, nv - 1, pcs)
+                harmony_reward += 1.0 if good_bass else -2.0
+            harmony_reward += 0.5 * sum(
+                resolves_down(seg, snd, sb, se, v, pcs) for v in range(nv - 1)
+                if ps[v] >= 0 and ps[v] % 12 not in pcs
+                and (forced_mask is None or not forced_mask[sb, v])
+            )
         live = [x for x in ps if x >= 0]
         if len(live) < min(2, nv):
             solo_beats += 1
@@ -600,8 +616,10 @@ def score_diminution_rollout(
         # Repeated pitches, abrupt voice disappearances/Swiss-cheese holes, & awkward leaps!
         for a, b_n in zip(ns, ns[1:]):
             gap = b_n[0] - (a[0] + a[1])
-            if b_n[2] == a[2] and 0 <= gap <= beat_steps:
+            if b_n[2] == a[2] and 0 <= gap < beat_steps:
                 rep_same += 1.5 if gap > 0 else 1.0
+            if gap == beat_steps:
+                continue
             if gap > 0:
                 exit_s = a[0] + a[1]
                 if gap <= 3:
@@ -662,7 +680,7 @@ def score_diminution_rollout(
     # 1. Rules (heavy penalty for forbidden, held harsh m2/M7, strong_diss, spacing, beat5)
     r_pen = (
         1.5 * forb_cnt
-        + 0.45 * sdiss_cnt
+        + 0.8 * sdiss_cnt
         + 0.25 * xrel_cnt
         + 0.20 * lsd_cnt
         + 0.18 * space_cnt
@@ -722,6 +740,7 @@ def score_diminution_rollout(
         "texture": float(r_texture),
         "flow": float(r_flow),
         "skel": float(r_skel),
+        "harmony": harmony_reward / max(1, chord_beats),
     }
     if extra_fn is not None:
         comps.update(extra_fn(grid, s0, s1))

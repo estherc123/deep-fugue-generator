@@ -78,6 +78,14 @@ def bass_first_order(nv: int) -> list[int]:
     return [nv - 1] + list(range(nv - 1))
 
 
+def diminution_order(nv: int, voice_order: str) -> list[int]:
+    if voice_order == "bass_first":
+        return bass_first_order(nv)
+    if voice_order == "top_down":
+        return list(range(nv))
+    raise ValueError(f"Unknown diminution voice order {voice_order!r}")
+
+
 def beat_spans(p: dict) -> tuple[np.ndarray, np.ndarray]:
     """(starts, ends) step indices for each beat covering [0, n_steps)."""
     n = int(p["n_steps"])

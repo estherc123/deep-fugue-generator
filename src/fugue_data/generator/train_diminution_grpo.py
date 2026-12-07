@@ -28,7 +28,7 @@ from .encode import NOTE0, SEG, STOI, load_corpus, prefix_tokens
 from .model_diminution import (CUR_FEATURES, NEXT_FEATURES, SEG_SKEL,
                                load_diminution_model)
 from .rewards_hier import DEFAULT_DIM_WEIGHTS, score_diminution_rollout
-from .skeleton import N_NOTES, piece_beat_data
+from .skeleton import N_NOTES, diminution_order, piece_beat_data
 from .train import _repo_root, _shift_ok
 from .train_diminution import _bar_music_chunk, _bar_skel_chunk
 
@@ -51,7 +51,7 @@ def _sample_top_p(logits: torch.Tensor, temp: float, top_p: float,
 
 
 def _prepare_dim_prompt(p: dict, bd: dict, ctx: int, prompt_bars: int,
-                        gen_bars: int, rng: np.random.Generator, shift: int = 0):
+                        gen_bars: int, rng: np.random.Generator, shift: int = 0, voice_order="top_down"):
     """Build interleaved prompt + target bars [start_bar .. start_bar + prompt_bars + gen_bars)."""
     n_bars = len(bd["bar_beats"])
     tot_bars = prompt_bars + gen_bars
@@ -83,13 +83,13 @@ def _prepare_dim_prompt(p: dict, bd: dict, ctx: int, prompt_bars: int,
                pre_cur, pre_next, "prefix", -1)]
 
     # Emit [SKEL k0], then for each bar k in [k0 .. k_end-1]: [SKEL k+1] (if < n_bars) + [MUSIC k]
-    ch0 = _bar_skel_chunk(p, bd, k0, plan=True)
+    ch0 = _bar_skel_chunk(p, bd, k0, plan=True, voice_order=voice_order)
     chunks.append((ch0[0], ch0[1], ch0[2], ch0[3], "skel", k0))
     for k in range(k0, k_end):
         if k + 1 < n_bars:
-            chs = _bar_skel_chunk(p, bd, k + 1, plan=True)
+            chs = _bar_skel_chunk(p, bd, k + 1, plan=True, voice_order=voice_order)
             chunks.append((chs[0], chs[1], chs[2], chs[3], "skel", k + 1))
-        chm = _bar_music_chunk(p, bd, k, plan=True)
+        chm = _bar_music_chunk(p, bd, k, plan=True, voice_order=voice_order)
         chunks.append((chm[0], chm[1], chm[2], chm[3], "music", k))
 
     # Concatenate and record bar-chunk slices
@@ -130,6 +130,7 @@ def _prepare_dim_prompt(p: dict, bd: dict, ctx: int, prompt_bars: int,
         "bd": bd,
         "shift": shift,
         "nv": nv,
+        "voice_order": voice_order,
         "k0": k0,
         "k_prompt_end": k_prompt_end,
         "k_end": k_end,
@@ -159,6 +160,10 @@ def rollout_diminution_group(
     """Roll out G parallel unmasked Stage 3 16th-note continuations with KV-cache."""
     model.eval()
     nv = item["nv"]
+    order = diminution_order(nv, model.voice_order)
+    if model.voice_order != item["voice_order"]:
+        raise ValueError("Prompt and checkpoint voice orders differ")
+    inv_order = np.argsort(order)
     seq_gt = item["seq_gt"]
     attr_gt = item["attr_gt"]
     cf_gt = item["cf_gt"]
@@ -198,7 +203,7 @@ def rollout_diminution_group(
     # Seed prev_step_tok from the last step of the last prompt music bar
     last_pm_a, last_pm_b = [(a, b) for kind, bk, a, b in spans if kind == "music" and bk == k_prompt_end - 1][0]
     if last_pm_b - last_pm_a >= nv:
-        prev_step_tok[:] = seq_gt[last_pm_b - nv:last_pm_b]
+        prev_step_tok[:] = seq_gt[last_pm_b - nv:last_pm_b][inv_order]
 
     # Collect per-position old_lp and free_mask across all generated music tokens
     old_lp = torch.zeros((G, T - 1), device=dev)
@@ -239,7 +244,7 @@ def rollout_diminution_group(
             # Step through every 16th-note token [a .. b - 1]
             for tgt_pos in range(a, b):
                 pos = tgt_pos - 1
-                v = (tgt_pos - a) % nv
+                v = order[(tgt_pos - a) % nv]
                 cf_s = {k: v_t[:, pos:pos + 1] for k, v_t in cf_all.items()}
                 nf_s = {k: v_t[:, tgt_pos:tgt_pos + 1] for k, v_t in nf_all.items()}
                 with torch.autocast("cuda", dtype=torch.bfloat16, enabled=dev.startswith("cuda")):
@@ -296,13 +301,14 @@ def rollout_diminution_group(
     rewards = []
     comps_list = []
     for i in range(G):
-        grid_i = np.concatenate([seq_np[i, a:b].reshape(-1, nv) for _, a, b in music_spans], axis=0)
+        grid_i = np.concatenate([seq_np[i, a:b].reshape(-1, nv)[:, inv_order] for _, a, b in music_spans], axis=0)
         r_tot, comps = score_diminution_rollout(
             grid_i, gen_off, len(grid_i),
             meter=meter, tonic=tonic, mode=mode,
             bar_steps=bar_steps, beat_steps=beat_steps,
             keys=keys_win, skel_tok=sk_win, starts_b=starts_win,
-            forced_mask=forced_win,
+            forced_mask=forced_win, chords=bd["feats_b"]["chord"][b0_all:b1_all],
+            pedals=bd["feats_b"]["pedal"][b0_all:b1_all],
         )
         rewards.append(r_tot)
         comps_list.append(comps)
@@ -472,7 +478,7 @@ def main():
     val_fugues = [(p, bd) for p, bd in val_pairs if p.get("corpus") == "fugue"]
     val_items = []
     for p, bd in (val_fugues + val_pairs)[:24]:
-        it = _prepare_dim_prompt(p, bd, ctx, args.prompt_bars, args.gen_bars, val_rng, shift=0)
+        it = _prepare_dim_prompt(p, bd, ctx, args.prompt_bars, args.gen_bars, val_rng, shift=0, voice_order=model.voice_order)
         if it is not None:
             val_items.append(it)
         if len(val_items) >= 14:
@@ -525,7 +531,7 @@ def main():
                 if not _shift_ok(p, sh):
                     sh = 0
                 item = _prepare_dim_prompt(
-                    p, bd, ctx, args.prompt_bars, args.gen_bars, rng, shift=sh
+                    p, bd, ctx, args.prompt_bars, args.gen_bars, rng, shift=sh, voice_order=model.voice_order
                 )
                 if item is not None:
                     break

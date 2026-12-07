@@ -65,6 +65,7 @@ class DiminutionGenerator(nn.Module):
                  next_features: dict | None = None,
                  n_attrs: int = N_ATTRS):
         super().__init__()
+        self.voice_order = "top_down"
         self.ctx = ctx
         self.d = d
         self.n_attrs = n_attrs
@@ -136,6 +137,7 @@ def load_diminution_model(path: Path, dev: str = "cuda"):
         m["ctx"], 0.0, ck.get("cur_features"), ck.get("next_features"),
         ck.get("n_attrs", N_ATTRS),
     ).to(dev)
+    model.voice_order = ck["config"].get("voice_order", "top_down")
     model.load_state_dict(ck["state"])
     model.eval()
     return model, ck

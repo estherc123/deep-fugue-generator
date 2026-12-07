@@ -17,16 +17,16 @@ from __future__ import annotations
 
 import numpy as np
 
-from .bach_rules import FORBIDDEN, check, notes
-from .encode import MIDI_LO, NOTE0, STOI
-from .labels import QUALS, QUAL_NAMES
+from .bach_rules import FORBIDDEN, check, notes, sounding
+from .beat_harmony import beat_harmony_cost, chord_pcs
+from .encode import MIDI_LO, NOTE0
 from .rules_select import rule_weights
 
 PAIR_RULES = {"par5", "par8", "hidden_outer", "crossing_bass", "lt_double"}
 
 
 def _harm_penalty(g: np.ndarray, a: int, b: int, kw: dict,
-                  chords: np.ndarray | None, beat_steps: int) -> float:
+                  chords: np.ndarray | None, beat_steps: int, fixed=None, pedal=None, beat_ends=None) -> float:
     """Extra harmonic safety cost (only active when chords is passed):
     prevents repair from introducing out-of-key notes, non-chord beat attacks,
     or harsh m2/M7 clashes across held notes."""
@@ -35,74 +35,67 @@ def _harm_penalty(g: np.ndarray, a: int, b: int, kw: dict,
     keys = kw.get("keys")
     tonic = int(kw.get("tonic", 0))
     mode = kw.get("mode", "major")
-    rest, hold = STOI["REST"], STOI["HOLD"]
-    n_notes = 88
     nv = g.shape[1]
-    # Reconstruct sounding pitches on [a, b)
-    snd = np.full((b - a, nv), -1, dtype=np.int16)
-    for v in range(nv):
-        cur = -1
-        for t in range(a):
-            tok = int(g[t, v])
-            if tok == rest:
-                cur = -1
-            elif NOTE0 <= tok < NOTE0 + n_notes:
-                cur = MIDI_LO + tok - NOTE0
-        for t in range(a, b):
-            tok = int(g[t, v])
-            if tok == rest:
-                cur = -1
-            elif NOTE0 <= tok < NOTE0 + n_notes:
-                cur = MIDI_LO + tok - NOTE0
-            snd[t - a, v] = cur
-
+    snd, att = sounding(g)
     pen = 0.0
-    for idx in range(b - a):
-        t = a + idx
-        c = int(chords[t]) if t < len(chords) else 0
-        cpcs = None
-        if c >= 2:
-            qi = (c - 2) // 12
-            rr = (c - 2) % 12
-            if qi < len(QUAL_NAMES):
-                cpcs = {(tonic + rr + iv) % 12 for iv in QUALS[QUAL_NAMES[qi]]}
+    for t in range(a, b):
+        cpcs = chord_pcs(chords[t], tonic) if t < len(chords) else None
         if keys is not None and t < len(keys):
             kt, kmin = keys[t]
         else:
             kt, kmin = tonic, (mode == "minor")
         sc = {(kt + x) % 12 for x in ((0, 2, 3, 5, 7, 8, 9, 10, 11) if kmin else (0, 2, 4, 5, 7, 9, 11))}
 
-        live = [int(snd[idx, v]) for v in range(nv) if snd[idx, v] >= 0]
-        on_beat = (beat_steps > 0 and (t % beat_steps == 0))
+        live = [int(snd[t, v]) for v in range(nv) if snd[t, v] >= 0]
+        bass_p = min(live) if live else -1
+        on_beat = t in beat_ends if beat_ends is not None else beat_steps > 0 and t % beat_steps == 0
+        if on_beat:
+            end = beat_ends[t] if beat_ends is not None else min(len(g), t + beat_steps)
+            pen += beat_harmony_cost(g, snd, t, end, cpcs, (kt, kmin), fixed,
+                                     pedal is not None and pedal[t] == 2)
         for v in range(nv):
-            m = int(snd[idx, v])
+            m = int(snd[t, v])
             if m < 0:
                 continue
             pc = m % 12
-            is_att = NOTE0 <= int(g[t, v]) < NOTE0 + n_notes
+            is_att = att[t, v]
             if is_att and pc not in sc and (cpcs is None or pc not in cpcs):
-                pen += 8.0
-            if on_beat and cpcs is not None and pc not in cpcs:
-                pen += 1.5
+                pen += 10.0
+            if not on_beat and cpcs is not None and pc not in cpcs:
+                if not is_att:
+                    # Penalize holding an off-chord pitch across multiple sixteenths
+                    pen += 3.0
+                # Extra penalty when an off-chord bass clashes (M2/m7/TT) with upper voices!
+                if m == bass_p and len(live) >= 2:
+                    for hi in live:
+                        if hi > m and (hi - m) % 12 in (1, 2, 6, 10, 11):
+                            pen += 4.0
+        if on_beat:
+            continue
         # Harsh semitone / M7 clashes (especially on beats or sustained)
         for i in range(len(live)):
             for j in range(i + 1, len(live)):
                 if abs(live[i] - live[j]) % 12 in (1, 11):
-                    pen += 5.0 if on_beat else 2.5
+                    pen += 3.5
+        # Minor-key b3 + #7 (III+ augmented triad / diminished 4th) clash
+        if kmin and len(live) >= 2:
+            lpcs = {x % 12 for x in live}
+            if ((kt + 3) % 12) in lpcs and ((kt + 11) % 12) in lpcs:
+                pen += 6.0
     return pen
 
 
-def _cost(g, a, b, kw, W, chords=None, beat_steps=4):
+def _cost(g, a, b, kw, W, chords=None, beat_steps=4, fixed=None, pedal=None, beat_ends=None):
     hits = check(g[a:b], start=0, **{**kw, "keys": kw["keys"][a:b] if kw.get("keys") else None})
     base = sum(W.get(r, 1.0) for r, _, _ in hits)
     if chords is not None:
-        base += _harm_penalty(g, a, b, kw, chords, beat_steps)
+        base += _harm_penalty(g, a, b, kw, chords, beat_steps, fixed, pedal, beat_ends)
     return base, sum(1 for r, _, _ in hits if r in FORBIDDEN)
 
 
 def repair(grid: np.ndarray, fixed: np.ndarray, kw: dict, bar: int, start: int = 0,
            max_passes: int = 4, final_from: int | None = None, final_pcs=None, bass_pcs=None,
-           chords: np.ndarray | None = None, beat_steps: int = 4) -> tuple[np.ndarray, int]:
+           chords: np.ndarray | None = None, beat_steps: int = 4, pedal=None, beat_ends=None) -> tuple[np.ndarray, int]:
     """(repaired grid, notes changed). kw: check() keyword args (meter, tonic,
     mode, keys) for the whole grid."""
     g = grid.copy()
@@ -133,9 +126,10 @@ def repair(grid: np.ndarray, fixed: np.ndarray, kw: dict, bar: int, start: int =
                     continue
                 n0, n1, m = note
                 a, b = max(0, n0 - bar), min(n, n1 + bar)
-                base, base_f = _cost(g, a, b, kw, W, chords=chords, beat_steps=beat_steps)
+                base, base_f = _cost(g, a, b, kw, W, chords=chords, beat_steps=beat_steps,
+                                        fixed=fixed, pedal=pedal, beat_ends=beat_ends)
                 best = (base_f, base, 0, m)
-                for dm in sorted(range(-9, 10), key=abs):
+                for dm in sorted(range(-12, 13), key=abs):
                     m2 = m + dm
                     if dm == 0 or not (36 <= m2 <= 86):
                         continue
@@ -144,7 +138,8 @@ def repair(grid: np.ndarray, fixed: np.ndarray, kw: dict, bar: int, start: int =
                         if m2 % 12 not in ok:
                             continue
                     g[n0, u] = NOTE0 + m2 - MIDI_LO
-                    c, f = _cost(g, a, b, kw, W, chords=chords, beat_steps=beat_steps)
+                    c, f = _cost(g, a, b, kw, W, chords=chords, beat_steps=beat_steps,
+                                        fixed=fixed, pedal=pedal, beat_ends=beat_ends)
                     if (f < best[0]) or (f == best[0] and c < best[1] - 1e-9):
                         best = (f, c, dm, m2)
                     g[n0, u] = NOTE0 + m - MIDI_LO

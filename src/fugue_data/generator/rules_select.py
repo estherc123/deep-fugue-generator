@@ -18,6 +18,8 @@ from fractions import Fraction
 import numpy as np
 
 from ..constraints.engine import evaluate, load_profile
+from .bach_rules import sounding
+from .beat_harmony import beat_harmony_cost
 from .encode import STEPS_PER_Q, tonic_pc
 from .report import _fragment
 
@@ -90,6 +92,22 @@ def rule_weights():
 _W = None
 
 
+def bar_harmony_cost(grid, starts, ends, first_step, chords, meta, fixed, pedal):
+    """Return the selection penalty and number of beats requiring backtracking."""
+    snd, _ = sounding(grid)
+    keys = meta.get("keys")
+    cost = bad = 0
+    for s, end in zip(starts, ends):
+        if s < first_step:
+            continue
+        key = keys[s] if keys is not None else (meta["tonic"], meta["mode"] == "minor")
+        beat_cost = beat_harmony_cost(grid, snd, s, end, chords[s], key, fixed,
+                                      pedal is not None and pedal[s] == 2)
+        cost += beat_cost
+        bad += int(beat_cost > 0)
+    return cost, bad
+
+
 def bar_score_v2(grid: np.ndarray, a: int, b: int, meta: dict) -> float:
     global _W
     from .bach_rules import check
@@ -117,7 +135,6 @@ _DISS = {1, 2, 5, 6, 10, 11}
 
 
 def exposed_dissonance(grid: np.ndarray, a: int, b: int, beat: int) -> int:
-    from .bach_rules import sounding
     snd, _ = sounding(grid[max(0, a - 4 * beat):b])
     off = min(a, 4 * beat)
     n = 0

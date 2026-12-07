@@ -31,11 +31,11 @@ from .encode import (MIDI_HI, MIDI_LO, NOTE0, SEG, STOI, VOCAB, prefix_tokens)
 from .labels import QUAL_NAMES, QUALS
 from .model_diminution import CUR_FEATURES, NEXT_FEATURES, SEG_SKEL
 from .rewards_hier import _zero_shift_periodic_loops
-from .rules_select import bar_score_v2, piece_meta_v2
+from .rules_select import bar_harmony_cost, bar_score_v2, piece_meta_v2
 from .sample import (ParallelMask, _diatonic, _in_scale, chord_bias_table, key_bias_table,
                      out_of_key_table, plan_tokens)
 from .skeleton import (N_ATTRS, N_NOTES, SKEL_FEATURES, bass_first_order,
-                       piece_beat_data)
+                       diminution_order, piece_beat_data)
 from .train_diminution import _bar_music_chunk, _bar_skel_chunk
 from .train_skeleton import _beat_arrays
 
@@ -1229,6 +1229,9 @@ def generate_diminution(
     # Build a working beat-data dict with the supplied skeleton
     bd_use = {**bd_base, "skel_tok": skel_tok.astype(np.int64), "skel_attr": skel_attr.astype(np.int64)}
     n, nv = int(p["n_steps"]), int(p["nv"])
+    order = diminution_order(nv, model.voice_order)
+    bass_first = model.voice_order == "bass_first"
+    inv_order = np.argsort(order)
     bar_beats = bd_use["bar_beats"]
     starts, ends = bd_use["starts"], bd_use["ends"]
     n_bars = len(bar_beats)
@@ -1256,8 +1259,8 @@ def generate_diminution(
     pre_nf = {k: np.zeros(Lp, dtype=np.int64) for k in NEXT_FEATURES}
 
     # Precompute all bar [SKEL] chunks and [MUSIC] feature templates
-    skel_chunks = [_bar_skel_chunk(p, bd_use, k, plan=True) for k in range(n_bars)]
-    music_chunks = [_bar_music_chunk(p, bd_use, k, plan=True) for k in range(n_bars)]
+    skel_chunks = [_bar_skel_chunk(p, bd_use, k, plan=True, voice_order=model.voice_order) for k in range(n_bars)]
+    music_chunks = [_bar_music_chunk(p, bd_use, k, plan=True, voice_order=model.voice_order) for k in range(n_bars)]
 
     # Forced 16th tokens (subject entries, pedals, exposition silence)
     forced = plan_tokens(p) if p.get("has_plan") else np.full((n, nv), -1, dtype=np.int64)
@@ -1462,7 +1465,7 @@ def generate_diminution(
         b0_k, b1_k = bar_beats[bar_k]
         s0_k = int(starts[b0_k])
         # Partial music of bar_k already decided: steps [s0_k .. cur_s] up to cur_v
-        rel_len = (cur_s - s0_k) * nv + cur_v  # tokens already decided in bar_k
+        rel_len = (cur_s - s0_k) * nv + inv_order[cur_v]  # tokens already decided in bar_k
 
         # Work backwards from bar_k adding complete prior bars until we fill ctx
         # Always include: prefix + [SKEL bar_k] + [SKEL bar_k+1] + partial [MUSIC bar_k]
@@ -1516,7 +1519,7 @@ def generate_diminution(
             mc = music_chunks[kb]
             sb0, sb1 = bar_beats[kb]
             ms0, ms1 = int(starts[sb0]), int(ends[sb1 - 1])
-            mtok = grid[:, ms0:ms1].reshape(n_tot, -1)
+            mtok = grid[:, ms0:ms1, :][:, :, order].reshape(n_tot, -1)
             tok_list.append(mtok)
             attr_list.append(np.zeros_like(mtok))
             cf_list.append(mc[2])
@@ -1539,7 +1542,7 @@ def generate_diminution(
         if rel_len > 0:
             sb0, sb1 = bar_beats[bar_k]
             ms0 = int(starts[sb0])
-            mtok = grid[:, ms0:cur_s + 1].reshape(n_tot, -1)[:, :rel_len]
+            mtok = grid[:, ms0:cur_s + 1, :][:, :, order].reshape(n_tot, -1)[:, :rel_len]
             tok_list.append(mtok)
             attr_list.append(np.zeros_like(mtok))
             cf_list.append({fk: fv[:rel_len] for fk, fv in mc_k[2].items()})
@@ -1699,18 +1702,9 @@ def generate_diminution(
                 cost += 5.0 if on_b else 2.0
             for a_i in range(len(live_s)):
                 for b_i in range(a_i + 1, len(live_s)):
-                    if abs(live_s[a_i] - live_s[b_i]) % 12 in (1, 11):
-                        cost += 3.0 if on_b else 1.2
+                    if not on_b and abs(live_s[a_i] - live_s[b_i]) % 12 in (1, 11):
+                        cost += 1.2
             if on_b and plan_chord_s[ss] is not None:
-                cp_s = plan_chord_s[ss]
-                for v in range(nv):
-                    if forced[ss, v] < 0 and snd_bar[idx_s, v] >= 0:
-                        m_v = int(snd_bar[idx_s, v])
-                        if (m_v % 12) not in cp_s:
-                            # Allow mild prepared suspension (held into beat, resolves down by step)
-                            is_h = int(g_one[ss, v]) == hold
-                            if not (is_h and (((m_v - 1) % 12 in cp_s) or ((m_v - 2) % 12 in cp_s))):
-                                cost += 4.0
                 if plan_bass_s[ss] is not None and live_s:
                     low_m_s = min(live_s)
                     if (low_m_s % 12) != plan_bass_s[ss]:
@@ -1807,38 +1801,7 @@ def generate_diminution(
                         cost -= 0.5
         return cost
 
-    def _bar_off_chord_beats(g_one: np.ndarray, b0_bar: int, b1_bar: int) -> int:
-        """Count beat onsets in this bar where >=2 free voices miss the planned chord (non-suspension)."""
-        s0_bar = int(starts[b0_bar])
-        s1_bar = int(ends[b1_bar - 1])
-        bad_b = 0
-        for ss in range(max(s0_bar, prompt_steps), s1_bar):
-            if ss not in step_to_beat or plan_chord_s[ss] is None:
-                continue
-            cp_s = plan_chord_s[ss]
-            miss_v = 0
-            for v in range(nv):
-                if forced[ss, v] >= 0:
-                    continue
-                tt = int(g_one[ss, v])
-                m_v = -1
-                is_h = (tt == hold)
-                if NOTE0 <= tt < NOTE0 + N_NOTES:
-                    m_v = MIDI_LO + tt - NOTE0
-                elif is_h:
-                    for bk in range(ss - 1, -1, -1):
-                        tb = int(g_one[bk, v])
-                        if NOTE0 <= tb < NOTE0 + N_NOTES:
-                            m_v = MIDI_LO + tb - NOTE0
-                            break
-                        elif tb != hold:
-                            break
-                if m_v >= 0 and (m_v % 12) not in cp_s:
-                    if not (is_h and (((m_v - 1) % 12 in cp_s) or ((m_v - 2) % 12 in cp_s))):
-                        miss_v += 1
-            if miss_v >= 2:
-                bad_b += 1
-        return bad_b
+    fixed = forced >= 0
 
     def _snap_pm():
         return (
@@ -1869,7 +1832,7 @@ def generate_diminution(
             first_gen_bar = bar_k
         if K > 1:
             bar_snaps[bar_k] = (
-                grid[:, :s0_k].copy(),
+                grid[:, :max(s0_k, prompt_steps)].copy(),
                 _snap_pm(),
                 [[list(vf_v) for vf_v in vf_i] for vf_i in voice_figs],
                 [[af_v for af_v in af_i] for af_i in active_fig],
@@ -1890,7 +1853,7 @@ def generate_diminution(
                     grid[:, s, w_f] = ft_w
                     for i in range(n_tot):
                         pm.decide(i, w_f, ft_w)
-            for v in range(nv):
+            for v in order:
                 ft = int(forced[s, v])
                 if ft >= 0:
                     stats["forced"] += 1
@@ -1971,10 +1934,11 @@ def generate_diminution(
                                 continue
                             if pm.pitch[i, v] >= 0 and abs(m_c - int(pm.pitch[i, v])) > 12:
                                 continue
-                            # Check crossing against already-decided voices (skip lower voices w > v
-                            # that are ALSO shifting together in this same sequence at step s!)
+                            # Undecided partners in the same sequence will shift together.
                             cross_bad = False
                             for u in range(v):
+                                if (s, u) in dim_seq_at and pm.new[i, u] == -2:
+                                    continue
                                 xu = int(pm.new[i, u]) if pm.new[i, u] != -2 else int(pm.pitch[i, u])
                                 if xu >= 0 and m_c > xu:
                                     cross_bad = True
@@ -2000,7 +1964,7 @@ def generate_diminution(
                             for w in range(nv):
                                 if w == v or (is_ped_seq and w == nv - 1):
                                     continue
-                                if w > v and (s, w) in dim_seq_at and pm.new[i, w] == -2:
+                                if (s, w) in dim_seq_at and pm.new[i, w] == -2:
                                     continue
                                 xw = int(pm.new[i, w]) if pm.new[i, w] != -2 else int(pm.pitch[i, w])
                                 if xw >= 0:
@@ -2093,8 +2057,7 @@ def generate_diminution(
                     if pm.pitch[i, v] >= 0 and hb[pm.pitch[i, v] - MIDI_LO] and pm.forced_leaps(i, v):
                         mask[i, hold] = float("-inf")
 
-                    # Check forced entries / forced leaps in ALL other voices (including w > v
-                    # whose pm.new[i, w] is not yet populated because voices run top-down!)
+                    # Check written entries and leaps in every other voice.
                     forced_clash_pitches = []
                     for w in range(nv):
                         if w == v or not (NOTE0 <= int(forced[s, w]) < NOTE0 + N_NOTES):
@@ -2164,9 +2127,7 @@ def generate_diminution(
                         if s in step_to_beat and mask[i, hold] == 0.0 and cp_now is not None and (pv_i % 12) not in cp_now:
                             diss_np = any(abs(pv_i - xw) % 12 in (1, 2, 6, 10, 11) for xw in oth_nonped)
                             res_down = (((pv_i - 1) % 12) in cp_now) or (((pv_i - 2) % 12) in cp_now)
-                            if diss_np and not res_down:
-                                mask[i, hold] = float("-inf")
-                            elif is_ped_s and not res_down:
+                            if not res_down and (diss_np or v == nv - 1) and not (is_ped_s and v == nv - 1):
                                 mask[i, hold] = float("-inf")
                         # Off-beat non-chord tones must be quick 16th passing/neighbor tones — never
                         # hold a non-chord pitch (e.g. C4 over E7/G#3!) for 2+ off-beat sixteenths!
@@ -2177,7 +2138,7 @@ def generate_diminution(
                             if on_s_prev not in step_to_beat or held_steps >= 2:
                                 mask[i, hold] = float("-inf")
                         # Non-pedal free voice held >= 3 beats: force it to move (no frozen whole-notes!)
-                        if not is_ped_s and held_steps >= 3 * beat_steps and s in step_to_beat:
+                        if not bass_first and not is_ped_s and held_steps >= 3 * beat_steps and s in step_to_beat:
                             mask[i, hold] = float("-inf")
 
                     b_mask = pm.banned(i, v)
@@ -2358,6 +2319,17 @@ def generate_diminution(
                             chord_ban = ~np.isin(pm.cands % 12, list(cp_now))
                             if not (b_mask | chord_ban).all():
                                 b_mask = b_mask | chord_ban
+                            elif bass_first and v == nv - 1 and not is_ped_s:
+                                # Preserve voice leading and chord membership before softer
+                                # melodic preferences when their intersection is empty.
+                                legal = ~(pm.banned(i, v) | c_mask | hb | chord_ban)
+                                legal &= (pm.cands >= 36) & (pm.cands <= 86)
+                                if pm.pitch[i, v] >= 0:
+                                    legal &= np.abs(pm.cands - pm.pitch[i, v]) <= 12
+                                if legal.any():
+                                    b_mask = ~legal
+                                else:
+                                    bar_dead_ends[i] += 1
                             elif mask[i, hold] != 0.0:
                                 bar_dead_ends[i] += 1
                         if len(oth_cur) == 1:
@@ -2534,7 +2506,7 @@ def generate_diminution(
                             if is_offbeat_exit or is_16th_exit or is_diss_exit or (n_oth_snd <= 1):
                                 mask[i, rest] = float("-inf")
                             elif skel_wants_sound:
-                                logits[i, rest] -= 4.5
+                                logits[i, rest] -= 1.0 if bass_first else 4.5
                         else:
                             # Currently resting: avoid re-entering after a tiny 1-3 sixteenth hole
                             # unless Stage 2 wants sound on this beat or <=1 other voice is sounding!
@@ -2544,7 +2516,7 @@ def generate_diminution(
                             elif 1 <= rest_dur < beat_steps and (s not in step_to_beat) and n_oth_snd >= 2:
                                 logits[i, rest] += 3.5  # stay silent cleanly until at least the next beat!
                             elif skel_wants_sound:
-                                logits[i, rest] -= 3.8
+                                logits[i, rest] -= 1.0 if bass_first else 3.8
 
                     # Encourage singing stepwise lines, directional 2-4 note Bach arcs, & tight upper-voice
                     # leap discipline (cuts sudden upper-voice 5th/6th/octave jumps 2-3x!)
@@ -2760,53 +2732,14 @@ def generate_diminution(
                             n_act_oth = 0
                         off_in_b = s - b_start_s
                         post_expo = (s >= expo_end_step_s3) and not (is_ped_s and v == nv - 1)
-                        in_ent_s3 = bool(in_entry_step_s3[s])
                         # Clean Baroque durations: never slice a held note into weird 5/7/9/11-sixteenth values!
                         if held_steps in (5, 7, 9, 10, 11, 13, 14, 15) and is_cons_now:
                             logits[i, hold] += 2.2
-                        if post_expo and not in_ent_s3:
-                            # Episodes: Subject-independent Baroque motor-rhythm (Bach invariant: hold% ~ 41%,
-                            # 0-active beats < 3%, >=2 active voices on 70-89% of post-exposition beats!)
-                            if s in step_to_beat:
-                                if held_steps >= 6 and is_cons_now:
-                                    logits[i, hold] -= 4.5
-                                elif held_steps >= beat_steps and is_cons_now:
-                                    logits[i, hold] -= 2.6
-                                elif sa_v in (3, 4) and matches_skel and held_steps < beat_steps:
-                                    logits[i, hold] += 0.7
-                                elif k_att >= 2 and is_cons_now and held_steps < beat_steps:
-                                    logits[i, hold] += 0.4
-                            else:
-                                if n_act_oth == 0 and my_att_beat <= 1:
-                                    # No other voice is moving inside this beat yet -> keep Baroque pulse alive!
-                                    if off_in_b == max(2, beat_steps // 2) and held_steps >= 2:
-                                        logits[i, hold] -= 3.2
-                                    elif off_in_b in (1, 3) and held_steps in (1, 2, 3):
-                                        logits[i, hold] -= 2.2
-                                elif n_act_oth == 1 and my_att_beat <= 1:
-                                    # Build toward 2 complementary active voices (especially on clean 8th/16th grid)
-                                    if off_in_b == max(2, beat_steps // 2) and held_steps in (2, 4):
-                                        logits[i, hold] -= 1.6
-                                    elif off_in_b == 1 and held_steps == 1 and v < nv - 1:
-                                        logits[i, hold] -= 0.9
-                                elif n_act_oth >= 2 and k_att >= 2 and is_cons_now and held_steps < beat_steps:
-                                    logits[i, hold] += 0.5
-                        elif post_expo and in_ent_s3:
-                            # Subject entries: let the subject + 1 countersubject shine without 16th-note clutter!
-                            if s in step_to_beat:
-                                if held_steps >= 8 and is_cons_now:
-                                    logits[i, hold] -= 3.0
-                                elif n_act_oth >= 1 and sa_v in (3, 4) and matches_skel and held_steps < 2 * beat_steps:
-                                    logits[i, hold] += 1.0
-                                elif n_act_oth >= 2 and is_cons_now and held_steps < 2 * beat_steps:
-                                    logits[i, hold] += 0.8
-                            else:
-                                if n_act_oth == 0 and my_att_beat <= 1:
-                                    if off_in_b == max(2, beat_steps // 2) and held_steps >= 2:
-                                        logits[i, hold] -= 2.4
-                                elif n_act_oth >= 2 and is_cons_now and held_steps < 2 * beat_steps:
-                                    # Subject + another voice are already active: breathe cleanly!
-                                    logits[i, hold] += 0.9
+                        if post_expo:
+                            if matches_skel and sa_v in (3, 4) and is_cons_now:
+                                logits[i, hold] += 0.5
+                            elif held_steps >= 3 * beat_steps and n_act_oth == 0:
+                                logits[i, hold] -= 0.75
                         elif held_steps < 2 * beat_steps:
                             if s in step_to_beat:
                                 if sa_v in (3, 4) and matches_skel:
@@ -2977,20 +2910,24 @@ def generate_diminution(
             did_backtrack = False
             for gi in range(n_out):
                 idx = np.arange(gi * K, (gi + 1) * K)
-                off_ch = [_bar_off_chord_beats(grid[i], b0_k, b1_k) for i in idx]
+                harmony = [
+                    bar_harmony_cost(grid[i, :s1_k], starts[b0_k:b1_k], ends[b0_k:b1_k],
+                                     a0, plan_chord_s, meta, fixed, pm.pedal)
+                    for i in idx
+                ]
                 scores = [
                     bar_score_v2(grid[i, :s1_k], a0, s1_k, meta)
                     + skel_adherence_w * skel_adherence_cost(grid[i], b0_k, b1_k)
-                    + 12.0 * float(bar_dead_ends[i])
+                    + harmony[j][0] + 12.0 * float(bar_dead_ends[i])
                     - select_lambda * lp_bar[i]
-                    for i in idx
+                    for j, i in enumerate(idx)
                 ]
+                bar_dead_ends[idx] += [bad for _, bad in harmony]
                 best_pos = int(np.argmin(scores))
                 best = idx[best_pos]
-                # If even the best of K=8 candidates hit a dead-end or >=2 off-chord beats
-                # (meaning bar_k - 1 painted the voices into a corner!), backtrack 1 bar!
-                if (n_out == 1 and first_gen_bar is not None and bar_k > first_gen_bar
-                        and (bar_dead_ends[best] > 0 or off_ch[best_pos] >= 2)
+                # Retry the preceding bar when the selected candidate has a dead end.
+                if (first_gen_bar is not None and bar_k > first_gen_bar
+                        and bar_dead_ends[best] > 0
                         and bar_bt_cnt.get(bar_k, 0) < 2 and (bar_k - 1) in bar_snaps):
                     bar_bt_cnt[bar_k] = bar_bt_cnt.get(bar_k, 0) + 1
                     stats["backtracks"] += 1
