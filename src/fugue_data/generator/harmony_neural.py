@@ -121,6 +121,7 @@ def _unit_emission_bias(
     log_nct = float(np.log(legacy_h.EMIT_NCT))
     log_wnct = float(np.log(legacy_h.EMIT_WEAK_NCT))
 
+    all_rel = fix_rel | wk_rel
     for sid in range(1, N_STATES):
         pcs = _STATE_PCS_REL[sid]
         for pc in fix_rel:
@@ -131,6 +132,14 @@ def _unit_emission_bias(
         for pc in wk_rel:
             if pc not in pcs:
                 bias[sid] += log_wnct
+        # In minor keys, never place a raised-7th chord (V / V7 / vii° containing #7)
+        # over a beat where the pinned subject sounds b3 (creating a III+ augmented triad
+        # clash #7+b3, e.g. D# against G in E minor!) or natural-7 (cross-relation #7 vs b7)!
+        if minor and (11 in pcs):
+            if 3 in all_rel:
+                bias[sid] -= 4.5
+            if 10 in all_rel:
+                bias[sid] -= 3.0
     return bias
 
 

@@ -2260,11 +2260,25 @@ def generate_diminution(
                                 b_mask = b_mask | lt_ban
                             if pm.pitch[i, v] >= 0 and (int(pm.pitch[i, v]) % 12 == lt_k) and mask[i, hold] == 0.0:
                                 mask[i, hold] = float("-inf")
-                        # 2) Minor-key dominant-3rd / chromatic inflection discipline
+                        # 2) Minor-key dominant-3rd / chromatic inflection / III+ (b3 + #7) discipline
                         if min_k:
                             nat7_k = (kt_k + 10) % 12
-                            r6_k = (kt_k + 9) % 12
+                            b3_k = (kt_k + 3) % 12
                             chrom_ban = np.zeros(N_NOTES, dtype=bool)
+                            # Never sound b3 against #7 simultaneously (diminished 4th / III+ augmented triad!)
+                            oth_pcs_k = {
+                                (int(pm.new[i, w]) if pm.new[i, w] != -2 else int(pm.pitch[i, w])) % 12
+                                for w in range(nv) if w != v and not (is_ped_s and w == nv - 1)
+                                and (int(pm.new[i, w]) if pm.new[i, w] != -2 else int(pm.pitch[i, w])) >= 0
+                            }
+                            if b3_k in oth_pcs_k:
+                                chrom_ban |= (pm.cands % 12 == lt_k)
+                                if pm.pitch[i, v] >= 0 and (int(pm.pitch[i, v]) % 12 == lt_k) and mask[i, hold] == 0.0:
+                                    mask[i, hold] = float("-inf")
+                            if lt_k in oth_pcs_k:
+                                chrom_ban |= (pm.cands % 12 == b3_k)
+                                if pm.pitch[i, v] >= 0 and (int(pm.pitch[i, v]) % 12 == b3_k) and mask[i, hold] == 0.0:
+                                    mask[i, hold] = float("-inf")
                             # If planned chord contains the raised leading tone (e.g. V / V7 / vii°),
                             # block natural-7 (e.g. D♮ inside B:dom7, G♮ inside E:maj)!
                             if cp_now is not None and (lt_k in cp_now) and (nat7_k not in cp_now):

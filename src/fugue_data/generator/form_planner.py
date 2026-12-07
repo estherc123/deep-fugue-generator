@@ -1019,7 +1019,10 @@ def realise_plan(form: dict, subject, rng, piece_id="planned") -> dict:
     keys_abs = [((tonic + d) % 12, bool(mn)) for d, mn in key_rel]
 
     # ---- harmony ---------------------------------------------------------- #
-    unit = harmonic_unit(meter)
+    # In compound meters (6/8, 9/8, 12/8), align Stage 1.5 harmony with the
+    # dotted-quarter beat (6 sixteenths) rather than eighth-note subdivisions (2)
+    # so Stage 1.5 sees full compound-melody arpeggios and matches Stage 2's beat grid!
+    unit = beat if (meter[1] >= 8 and meter[0] % 3 == 0 and meter[0] > 3) else harmonic_unit(meter)
     U = n // unit
     fixed = [set() for _ in range(U)]
     weak = [set() for _ in range(U)]           # entry notes struck inside a unit
@@ -1072,6 +1075,22 @@ def realise_plan(form: dict, subject, rng, piece_id="planned") -> dict:
                 put(u - 1, S_(7, ("dom7",) if form.get("sevenths") else ("maj", "dom7"), (0,)))
             put(u - 2, S_(2, ("min", "hdim7", "dim", "min7"), (0, 1)) | S_(5, ("maj", "min"), (0, 1))
                 | S_(7, ("maj", "dom7"), (0,)))
+    # Exposition entries beyond the opening solo: anchor the entry beat to tonic
+    # (or dominant if the entry begins on scale degree 5) so the answer/subject
+    # lands on crisp local tonic harmony rather than an ambiguous maj7 substitute!
+    for e_i, e in enumerate(form["entries"]):
+        if e_i == 0 or e.get("section") != "exposition":
+            continue
+        u_e = int(e["start"]) // unit
+        if 0 <= u_e < U:
+            kd_e, kmin_e = keys_abs[min(n - 1, int(e["start"]))]
+            tq_e = ("min",) if kmin_e else ("maj",)
+            # Allow tonic triad (root or 1st inv) or V if entry starts on scale degree 5/2
+            ent_pcs = fixed[u_e]
+            t_pcs = {kd_e, (kd_e + (3 if kmin_e else 4)) % 12, (kd_e + 7) % 12}
+            if not ent_pcs or ent_pcs <= t_pcs:
+                put(u_e, S_(0, tq_e, (0, 1)))
+
     # sequences: fix root motion per chord span in the episode's target key
     seq_list = []
     per_bar = max(1, bar // unit)
