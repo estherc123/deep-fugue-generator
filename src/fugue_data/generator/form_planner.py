@@ -1164,6 +1164,7 @@ def realise_plan(form: dict, subject, rng, piece_id="planned") -> dict:
     keys_u = [keys_abs[min(n - 1, u * unit)] for u in range(U)]
     if form.get("harmony_model"):
         from .harmony_neural import plan_chords_neural
+        from .encode import MIDI_LO
 
         # Build phrase boundaries from Stage 1 cadences so the neural model plans
         # authentic Bach harmonic arcs directly into each cadence & key area!
@@ -1199,6 +1200,12 @@ def realise_plan(form: dict, subject, rng, piece_id="planned") -> dict:
             for u_p in range(q_ped["start"] // unit, min(U, q_ped["end"] // unit)):
                 pedal_pcs_u[u_p] = (p_abs - keys_u[u_p][0]) % 12
 
+        pinned_bass = np.full(U, -1, dtype=int)
+        for s in range(0, U * unit, beat):
+            pn = int(p["pnote"][s, nv - 1])
+            if pn >= 2 and pedal_pcs_u[s // unit] < 0:
+                pinned_bass[s // unit] = (MIDI_LO + pn - 2) % 12
+
         states = plan_chords_neural(
             U, keys_u, fixed, allowed, rng,
             ckpt_path=form["harmony_model"],
@@ -1210,7 +1217,7 @@ def realise_plan(form: dict, subject, rng, piece_id="planned") -> dict:
             genre=form.get("harmony_genre", "any"),
             richness=int(form.get("harmony_richness", 2)),
             adaptive_richness=True,
-            pedal_pcs=pedal_pcs_u,
+            pedal_pcs=pedal_pcs_u, pinned_bass=pinned_bass,
             entry_busy=entry_busy,
             section_starts=sec_starts,
             n_candidates=16,

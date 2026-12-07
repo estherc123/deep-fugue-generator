@@ -233,7 +233,7 @@ def _realise_motif_pitches(motif: Motif, anchor_deg: int, kpc: int, kmin: bool) 
 
 def _fit_anchor_degree(motif: Motif, start_t: int, voice: int, centre: int,
                        p: dict, key_rel: list, tonic: int, beat_steps: int,
-                       n: int, nv: int) -> tuple[int, list[int], float] | None:
+                       n: int, nv: int, *, pin: bool = False) -> tuple[int, list[int], float] | None:
     """Find the diatonic anchor degree in voice's register that best fits Stage 1.5 chords
     and avoids crossings & harsh beat clashes against already-pinned notes."""
     kd, kmin = key_rel[min(n - 1, start_t)]
@@ -265,6 +265,9 @@ def _fit_anchor_degree(motif: Motif, start_t: int, voice: int, centre: int,
             is_strong = (s0 % beat_steps == 0) or (dur >= max(2, beat_steps // 2))
             if cpcs is not None:
                 in_c = (m % 12) in cpcs
+                if pin and voice == nv - 1 and s0 % beat_steps == 0 and not in_c:
+                    conflict = True
+                    break
                 if is_strong:
                     beat_total += 1
                     if in_c:
@@ -514,7 +517,8 @@ def plan_varied_episode_motives(p: dict, form: dict, subject, key_rel: list,
             # ensuring Statements 1 & 2 transpose cleanly with ~90%+ chord adherence!
             wrote_lead0 = False
             if is_free(lead, a, motif.span):
-                fit0 = _fit_anchor_degree(motif, a, lead, centres[lead], p, key_rel, tonic, beat, n, nv)
+                fit0 = _fit_anchor_degree(motif, a, lead, centres[lead], p, key_rel, tonic, beat, n, nv,
+                                              pin=not (sec.get("locked_sequence") or sec.get("codetta")))
                 if fit0 is not None:
                     if sec.get("locked_sequence") or sec.get("codetta"):
                         _add_soft_hints(soft_hints, lead, a, motif, fit0[1], n, weight=2.8)
@@ -577,7 +581,8 @@ def plan_varied_episode_motives(p: dict, form: dict, subject, key_rel: list,
                 use_child = (child_m is not None and idx_slot >= 2)
                 m_slot = child_m if use_child else motif
                 if is_free(v_use, t_cur, m_slot.span):
-                    fit = _fit_anchor_degree(m_slot, t_cur, v_use, centres[v_use], p, key_rel, tonic, beat, n, nv)
+                    fit = _fit_anchor_degree(m_slot, t_cur, v_use, centres[v_use], p, key_rel, tonic, beat, n, nv,
+                                                 pin=idx_slot == 0)
                     if fit is not None:
                         if idx_slot == 0:
                             _write_pinned_motif(p, v_use, t_cur, m_slot, fit[1], n)

@@ -207,6 +207,7 @@ def rollout_diminution_group(
 
     # Collect per-position old_lp and free_mask across all generated music tokens
     old_lp = torch.zeros((G, T - 1), device=dev)
+    hold_allowed = torch.zeros((G, T - 1), dtype=torch.bool, device=dev)
     free_mask = torch.zeros(T - 1, dtype=torch.bool, device=dev)
     pnote_gt = nf_gt["pnote"]
 
@@ -261,6 +262,7 @@ def rollout_diminution_group(
                     free_mask[pos] = True
                     m = base_mask.unsqueeze(0).repeat(G, 1)
                     can_hold = torch.from_numpy(prev_step_tok[:, v] != rest).to(dev)
+                    hold_allowed[:, pos] = can_hold
                     m[can_hold, hold] = 0.0
                     tok, lp = _sample_top_p(logits_s[:, 0] + m, temp, top_p, g_rng)
                     seq[:, tgt_pos] = tok
@@ -331,6 +333,7 @@ def rollout_diminution_group(
         "nf_all": nf_all,
         "old_lp": old_lp,
         "free_mask": free_mask,
+        "hold_allowed": hold_allowed,
         "failure_cost": torch.from_numpy(failure_cost).to(dev),
         "forced_dead_ends": forced_dead_ends,
         "failure_events": forbidden_or_harmony_events,
@@ -382,6 +385,8 @@ def grpo_dim_loss(
     with torch.autocast("cuda", dtype=torch.bfloat16, enabled=dev.startswith("cuda")):
         logits = model(x, xa, cf, nf)
     logits_m = logits[:, fm].float() + mus_mask  # (G, M, V)
+    hold_banned = ~roll["hold_allowed"][:, fm]
+    logits_m[..., STOI["HOLD"]].masked_fill_(hold_banned, float("-inf"))
     tgt_m = tgt[:, fm]                            # (G, M)
     new_lp = F.log_softmax(logits_m, dim=-1).gather(-1, tgt_m.unsqueeze(-1)).squeeze(-1)
 
@@ -389,6 +394,7 @@ def grpo_dim_loss(
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=dev.startswith("cuda")):
             ref_logits = ref_model(x, xa, cf, nf)
         ref_lm = ref_logits[:, fm].float() + mus_mask
+        ref_lm[..., STOI["HOLD"]].masked_fill_(hold_banned, float("-inf"))
         ref_lp = F.log_softmax(ref_lm, dim=-1).gather(-1, tgt_m.unsqueeze(-1)).squeeze(-1)
 
     old_lp = roll["old_lp"][:, fm]
@@ -429,6 +435,7 @@ def evaluate_dim_val(model, val_items: list[dict], G: int, dev: str, seed: int =
     all_r = []
     dead_ends = []
     failures = []
+    risks = []
     comp_sums: dict[str, float] = {}
     n_tot = 0
     for it in val_items:
@@ -436,11 +443,14 @@ def evaluate_dim_val(model, val_items: list[dict], G: int, dev: str, seed: int =
         all_r.extend(roll["rewards"].tolist())
         dead_ends.extend(roll["forced_dead_ends"])
         failures.extend(roll["failure_events"])
+        if roll["free_mask"].any():
+            risks.extend(roll["failure_cost"][:, roll["free_mask"]].mean(dim=1).tolist())
         for c in roll["comps"]:
             for k, v in c.items():
                 comp_sums[k] = comp_sums.get(k, 0.0) + v
             n_tot += 1
     out = {"reward": round(float(np.mean(all_r)), 4),
+           "selection_score": round(float(np.mean(all_r)) - (float(np.mean(risks)) if risks else 0.0), 4),
            "forced_dead_ends_per_rollout": round(float(np.mean(dead_ends)), 4),
            "failure_events_per_rollout": round(float(np.mean(failures)), 4)}
     for k, v in comp_sums.items():
@@ -528,7 +538,7 @@ def main():
          "train_pieces": len(train_pairs), "val_prompts": len(val_items),
          "weights": DEFAULT_DIM_WEIGHTS, "val_step0": base_val})
 
-    best_val = base_val["reward"]
+    best_val = base_val["selection_score"]
     best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
 
     for step in range(1, args.steps + 1):
@@ -593,9 +603,9 @@ def main():
 
         if step % args.eval_every == 0 or step == args.steps:
             val_m = evaluate_dim_val(model, val_items, G=3, dev=dev)
-            improved = val_m["reward"] > best_val
+            improved = val_m["selection_score"] > best_val
             if improved:
-                best_val = val_m["reward"]
+                best_val = val_m["selection_score"]
                 best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
                 ck_out = dict(ck)
                 ck_out["state"] = best_state
@@ -608,7 +618,7 @@ def main():
         ck_out["state"] = best_state
         ck_out["grpo"] = {"base": args.base, "step": args.steps, "val": base_val, "base_val": base_val}
         torch.save(ck_out, out_path)
-    log({"event": "done", "best_val": round(best_val, 4), "base_val": base_val["reward"], "out": str(out_path)})
+    log({"event": "done", "best_val": round(best_val, 4), "base_val": base_val["selection_score"], "out": str(out_path)})
     log_f.close()
 
 

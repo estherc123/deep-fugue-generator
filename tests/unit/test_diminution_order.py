@@ -73,3 +73,19 @@ def test_pinned_attack_after_free_leap_has_no_legal_alternative():
                                  skel_tok=grid[::4], starts_b=np.array([0, 4]),
                                  forced_mask=fixed, failure_events=events, last_voice=1)
         assert events[4, 2] == expected
+
+
+def test_pinned_bass_retains_cadential_chord_in_a_compatible_inversion():
+    from fugue_data.generator import harmony
+    from fugue_data.generator.harmony_neural import (
+        _fixed_bass_mask, _legacy_allowed_to_mask, _STATE_ROOT_REL, _STATE_BASS_REL, _STATE_QUAL,
+    )
+
+    root_position = _legacy_allowed_to_mask(harmony.state_ids(0, ("maj",), (0,)))
+    mask = _fixed_bass_mask(root_position, 7)
+    assert mask.any()
+    assert np.all(_STATE_BASS_REL[mask] == 7)
+    assert np.all(_STATE_ROOT_REL[mask] == 0)
+    assert all(_STATE_QUAL[i] == "maj" for i in np.flatnonzero(mask))
+    fallback = _fixed_bass_mask(root_position, 1)
+    assert fallback.any() and np.all(_STATE_BASS_REL[fallback] == 1)

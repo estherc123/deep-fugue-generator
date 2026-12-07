@@ -21,6 +21,7 @@ from . import harmony as legacy_h
 from .bach_phrase_dataset import (
     CAD_TO_ID,
     GENRE_NAMES,
+    N_INVS,
     N_STATES,
     id_to_state,
     remap_state_key,
@@ -90,6 +91,20 @@ def _legacy_allowed_to_mask(allowed_legacy: set[int] | None) -> np.ndarray | Non
     if legacy_h.SIDX[None] in allowed_legacy:
         mask[0] = True
     return mask if mask.any() else None
+
+
+def _fixed_bass_mask(allowed, bass_rel):
+    """Keep the planned chord family where a different inversion fits the bass."""
+    exact = _STATE_BASS_REL == bass_rel
+    if allowed is None:
+        return exact
+    if (allowed & exact).any():
+        return allowed & exact
+    # The cadence or sequence may prescribe the right chord in a different
+    # inversion. Retain its root and quality before considering other chords.
+    families = np.repeat(allowed[1:].reshape(-1, N_INVS).any(axis=1), N_INVS)
+    compatible = exact & np.r_[False, families]
+    return compatible if compatible.any() else exact
 
 
 def _unit_emission_bias(
@@ -242,6 +257,7 @@ def plan_chords_neural(
     richness: int = 2,
     adaptive_richness: bool = True,
     pedal_pcs: list[int] | None = None,
+    pinned_bass: np.ndarray | None = None,
     entry_busy: np.ndarray | None = None,
     section_starts: set[int] | None = None,
     n_candidates: int = 16,
@@ -326,7 +342,10 @@ def plan_chords_neural(
                 pin_wk[idx, (pc - kt) % 12] = 1.0
             emit_biases.append(_unit_emission_bias(kt, bool(km), f_pcs, w_pcs, seventh_bonus=seventh_bonus))
             al_u = allowed[u] if (allowed is not None and u < len(allowed)) else None
-            allow_masks.append(_legacy_allowed_to_mask(al_u))
+            mask = _legacy_allowed_to_mask(al_u)
+            if pinned_bass is not None and pinned_bass[u] >= 0:
+                mask = _fixed_bass_mask(mask, (int(pinned_bass[u]) - kt) % 12)
+            allow_masks.append(mask)
 
         t_kr = torch.from_numpy(key_rel).unsqueeze(0).to(dev)
         t_mn = torch.from_numpy(minor_arr).unsqueeze(0).to(dev)
