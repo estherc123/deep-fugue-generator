@@ -1517,7 +1517,7 @@ def plan_piece(subject, meter, mode, tonic, nv, seed=0, piece_id="planned", grou
     """groups: number of middle-section entry groups (default 2-4; 6-8 gives a
     fugue at the scale of BWV 543). motives: episodes worked from subject
     fragments (episode_motives). varied_motives: Stage 1 motivic variation,
-    3-4-step sequence, and frequency-decay planner (motives.py)."""
+    short sequences and development of earlier variations (motives.py)."""
     rng = np.random.default_rng(seed)
     form = plan_form(subject, meter, mode, tonic, nv, rng, groups, paced=paced,
                      varied_motives=varied_motives)

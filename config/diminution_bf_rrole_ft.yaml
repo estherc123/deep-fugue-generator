@@ -1,0 +1,37 @@
+# Stage 3 (Path 1 — Dual-LR Warm-Start): Fine-tuned from diminution_bf_v1.pt
+# with 25x faster LR on the new `rhythm_role` embedding and gentle 2.5e-5 backbone LR
+# on chorale-free polyphonic Baroque (fugue: 3.0, chorale: 0.0, other: 1.0).
+seed: 0
+voice_order: bass_first
+init_from: data/models/diminution_bf_v1.pt
+out: data/models/diminution_bf_rrole_ft.pt
+baroque: true
+labels: true
+rhythm_role: true
+rhythm_role_dropout: 0.15
+val_on_fugues: true
+skel_dropout: 0.08
+plan_dropout: 0.15
+corpus_weight:
+  fugue: 3.0
+  chorale: 0.0
+  other: 1.0
+
+model:
+  d: 512
+  layers: 10
+  heads: 8
+  ctx: 3072
+  dropout: 0.25
+
+optim:
+  lr: 2.5e-5
+  rrole_lr_mult: 25.0
+  weight_decay: 0.1
+  warmup: 150
+  batch: 12
+  max_steps: 2500
+
+log_every: 50
+eval_every: 250
+patience: 5

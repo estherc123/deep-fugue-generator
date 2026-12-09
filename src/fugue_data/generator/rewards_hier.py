@@ -15,6 +15,7 @@ from .bach_rules import FORBIDDEN, check, sounding
 from .beat_harmony import chord_pcs, resolves_down
 from .encode import MIDI_LO, NOTE0, STOI
 from .labels import QUAL_NAMES, QUALS
+from .motif_history import MotifHistory
 from .skeleton import N_NOTES
 
 _NQ = len(QUAL_NAMES)
@@ -399,10 +400,167 @@ def score_skeleton_rollout(
 DEFAULT_DIM_WEIGHTS = {
     "rules": 2.0,
     "rhythm": 1.3,
+    "motif_timing": 0.5,
     "texture": 0.9,
     "flow": 1.0,
     "skel": 1.0,
+    "seventh_res": 0.6,
 }
+
+
+def _vertical_seventh_pcs(pcs: set[int]) -> tuple[set[int], bool]:
+    """Return ``(seventh_pcs, is_dom7)`` from a 3- or 4-note pitch-class set."""
+    out: set[int] = set()
+    is_dom = False
+    for r in pcs:
+        for tones in ((0, 4, 7, 10), (0, 3, 6, 10), (0, 3, 7, 10), (0, 4, 7, 11)):
+            if {(r + t) % 12 for t in tones} == pcs:
+                out.add((r + tones[3]) % 12)
+                if tones == (0, 4, 7, 10):
+                    is_dom = True
+    return out, is_dom
+
+
+def classify_seventh_resolutions(
+    grid: np.ndarray,
+    snd: np.ndarray,
+    a: int,
+    b: int,
+    starts_b: np.ndarray,
+    beat_steps: int,
+    tonic: int,
+    *,
+    chords_b: np.ndarray | None = None,
+    plan_chord_s: list[set[int] | None] | None = None,
+    plan_sev_s: list[set[int] | None] | None = None,
+    plan_dom7_s: list[bool] | None = None,
+    forced_mask: np.ndarray | None = None,
+    pedals: np.ndarray | None = None,
+) -> list[tuple[int, int, str, bool, int]]:
+    """Classify every free chordal-7th sounding on a beat in ``[a, b)``.
+
+    Recognizes all five authentic Baroque resolution modes before flagging a
+    truly unresolved 7th:
+      - ``"direct_down"``:     next note in same voice steps down -1/-2 st
+      - ``"orn_or_arp_down"``: arpeggiated / ornamental motion within the chord
+                               that still lands on m-1 or m-2 by chord change
+      - ``"common_tone"``:     pitch m stays sounding as a consonant tone of the next chord
+      - ``"passing_up"``:      approached from below by step and steps up +1/+2
+      - ``"transferred"``:     another voice takes the resolution pitch class (m-1 or m-2)
+      - ``"unresolved"``:      none of the above (true Baroque resolution failure)
+
+    Returns ``(beat_step, voice, category, is_dom7, res_step)`` tuples.
+    """
+    T, nv = grid.shape
+    rest = STOI["REST"]
+    out: list[tuple[int, int, str, bool, int]] = []
+    if len(starts_b) == 0:
+        return out
+    b_indices = np.flatnonzero((starts_b >= a) & (starts_b < b))
+    if len(b_indices) == 0:
+        return out
+
+    def _chord_info_at(bi_idx: int, step_t: int):
+        if plan_sev_s is not None and 0 <= step_t < len(plan_sev_s):
+            sev = plan_sev_s[step_t]
+            cp = plan_chord_s[step_t] if (plan_chord_s is not None and step_t < len(plan_chord_s)) else None
+            is_d = bool(plan_dom7_s[step_t]) if (plan_dom7_s is not None and step_t < len(plan_dom7_s)) else False
+            return cp, (set(sev) if sev else set()), is_d
+        if chords_b is not None and 0 <= bi_idx < len(chords_b) and int(chords_b[bi_idx]) >= 2:
+            cc = int(chords_b[bi_idx])
+            qi, rr = (cc - 2) // 12, (cc - 2) % 12
+            if qi < len(QUAL_NAMES):
+                qn = QUAL_NAMES[qi]
+                ivs = QUALS[qn]
+                cp = {(tonic + rr + iv) % 12 for iv in ivs}
+                tp = {(tonic + rr + iv) % 12 for iv in ivs[:3]}
+                sev = (cp - tp) if (len(cp) >= 4 and len(tp) == 3) else set()
+                return cp, sev, (qn == "dom7")
+        return None, set(), False
+
+    for bi in b_indices:
+        sb = int(starts_b[bi])
+        if sb >= T - 1:
+            continue
+        if pedals is not None and bi < len(pedals) and int(pedals[bi]) == 2:
+            continue
+        cp, sev, is_dom = _chord_info_at(int(bi), sb)
+        if not sev:
+            pcs_v = {int(snd[sb, v]) % 12 for v in range(nv) if snd[sb, v] >= 0}
+            if len(pcs_v) >= 3:
+                sev, is_dom = _vertical_seventh_pcs(pcs_v)
+        if not sev:
+            continue
+
+        # Find resolution beat (next beat where planned chord changes, else next beat)
+        bi_res = int(bi) + 1
+        if chords_b is not None and bi < len(chords_b):
+            c0 = int(chords_b[bi])
+            while bi_res < len(starts_b) and bi_res < len(chords_b) and int(chords_b[bi_res]) == c0 and (bi_res - int(bi)) < 2:
+                bi_res += 1
+        elif plan_chord_s is not None and cp is not None:
+            while bi_res < len(starts_b) and int(starts_b[bi_res]) < T and plan_chord_s[int(starts_b[bi_res])] == cp and (bi_res - int(bi)) < 2:
+                bi_res += 1
+        t_res = int(starts_b[bi_res]) if bi_res < len(starts_b) else min(T - 1, sb + beat_steps)
+        if t_res >= T or t_res >= b:
+            # Resolution lies beyond the evaluated window — don't falsely penalize!
+            continue
+        cp_next, _, _ = _chord_info_at(bi_res, t_res)
+
+        for v in range(nv):
+            m = int(snd[sb, v])
+            if m < 0 or (m % 12) not in sev:
+                continue
+            if forced_mask is not None and bool(forced_mask[sb, v]):
+                continue
+            res_pcs = {(m - 1) % 12, (m - 2) % 12}
+
+            # Collect subsequent attacks in voice v through t_res (+ half beat for delayed/ornamental)
+            nxt_pitches: list[tuple[int, int]] = []
+            for k in range(sb + 1, min(b, t_res + max(2, beat_steps // 2) + 1)):
+                tk = int(grid[k, v])
+                if tk == rest:
+                    break
+                if NOTE0 <= tk < NOTE0 + N_NOTES:
+                    nxt_pitches.append((k, MIDI_LO + tk - NOTE0))
+            snd_at_res = int(snd[t_res, v])
+
+            # Check prior pitch for genuine ascending passing-up approach
+            prev_m = -1
+            for k in range(sb - 1, max(-1, sb - 2 * beat_steps), -1):
+                tk = int(grid[k, v])
+                if tk == rest:
+                    break
+                if NOTE0 <= tk < NOTE0 + N_NOTES:
+                    pm_k = MIDI_LO + tk - NOTE0
+                    if pm_k != m:
+                        prev_m = pm_k
+                        break
+
+            # 1. Direct downward step (-1 or -2 st)
+            if nxt_pitches and -2 <= (nxt_pitches[0][1] - m) <= -1:
+                cat = "direct_down"
+            # 2. Ornamental / arpeggiated downward resolution (lands on m-1 or m-2 by chord change)
+            elif (-2 <= (snd_at_res - m) <= -1) or any(-2 <= (pm - m) <= -1 for _, pm in nxt_pitches):
+                cat = "orn_or_arp_down"
+            # 3. Common tone (stays on m as a consonant tone of the resolution chord)
+            elif snd_at_res == m and (cp_next is None or (m % 12) in cp_next):
+                cat = "common_tone"
+            # 4. Passing upward (e.g. V4/3 -> I6: approached by step from below or smooth +1/+2 into chord)
+            elif (
+                (prev_m >= 0 and 1 <= (m - prev_m) <= 2)
+                and ((nxt_pitches and 1 <= (nxt_pitches[0][1] - m) <= 2) or (1 <= (snd_at_res - m) <= 2))
+                and (cp_next is None or (snd_at_res % 12) in cp_next)
+            ):
+                cat = "passing_up"
+            # 5. Transferred resolution (another voice takes (m-1)%12 or (m-2)%12 at t_res)
+            elif any(w != v and snd[t_res, w] >= 0 and (int(snd[t_res, w]) % 12) in res_pcs for w in range(nv)):
+                cat = "transferred"
+            else:
+                cat = "unresolved"
+
+            out.append((sb, v, cat, is_dom, t_res))
+    return out
 
 
 def discounted_failure_costs(events: np.ndarray, order: list[int], beat_steps: int) -> np.ndarray:
@@ -438,6 +596,7 @@ def score_diminution_rollout(
     pedals=None,
     failure_events=None,
     last_voice=None,
+    motif_prefix=None,
 ) -> tuple[float, dict[str, float]]:
     """Score rolled-out 16th-note window [s0, s1) stitched onto context [0, s0)."""
     w = weights or DEFAULT_DIM_WEIGHTS
@@ -778,6 +937,33 @@ def score_diminution_rollout(
     ook_r = ook_cnt / max(1, free_att)
     r_skel = (sk_r - 0.45) * 1.6 + (tri_r - 0.35) * 0.9 - ook_r * 3.0
 
+    # 6. Chordal-7th Baroque resolution quality (recognizing all 5 valid modes:
+    #    direct_down, orn_or_arp_down, common_tone, passing_up, transferred — only penalizing truly unresolved!)
+    sev_events = classify_seventh_resolutions(
+        seg, snd, s0, s1, starts_b, beat_steps, tonic,
+        chords_b=chords, forced_mask=forced_mask, pedals=pedals,
+    )
+    if sev_events:
+        sev_score_sum = 0.0
+        for _, v_s, cat_s, is_dom_s, t_res_s in sev_events:
+            if cat_s == "direct_down":
+                sev_score_sum += 1.0
+            elif cat_s == "orn_or_arp_down":
+                sev_score_sum += 0.85
+            elif cat_s == "transferred":
+                sev_score_sum += 0.60
+            elif cat_s == "common_tone":
+                sev_score_sum += 0.55
+            elif cat_s == "passing_up":
+                sev_score_sum += (-0.15 if is_dom_s else 0.35)
+            else:  # truly unresolved
+                sev_score_sum -= 2.5
+                if failure_events is not None and 0 <= t_res_s < len(failure_events):
+                    failure_events[t_res_s, v_s] = max(1.0, failure_events[t_res_s, v_s])
+        r_sev = float(np.clip(sev_score_sum / len(sev_events), -2.5, 1.0))
+    else:
+        r_sev = 0.0
+
     comps = {
         "rules": float(r_rules),
         "rhythm": float(r_rhythm),
@@ -785,7 +971,15 @@ def score_diminution_rollout(
         "flow": float(r_flow),
         "skel": float(r_skel),
         "harmony": harmony_reward / max(1, chord_beats),
+        "seventh_res": r_sev,
     }
+    if motif_prefix is None:
+        history = MotifHistory(nv, bar_steps)
+        history.observe(grid[:s0])
+    else:
+        history = motif_prefix.fork()
+    comps["motif_timing"] = history.score(grid[s0:s1],
+                                          None if forced_mask is None else forced_mask[s0:s1])
     if extra_fn is not None:
         comps.update(extra_fn(grid, s0, s1))
 

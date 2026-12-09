@@ -18,3 +18,6 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 markers = ["slow: touches the full normalized corpus on disk"]
+
+[tool.setuptools.package-data]
+"fugue_data.generator" = ["motif_timing.npz"]

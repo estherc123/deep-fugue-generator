@@ -25,8 +25,11 @@ import torch
 import torch.nn.functional as F
 
 from .encode import NOTE0, SEG, STOI, load_corpus, prefix_tokens
+from .motif_history import MotifHistory
+from .voice_leading import VoiceLeadingScorer
 from .model_diminution import (CUR_FEATURES, NEXT_FEATURES, SEG_SKEL,
                                load_diminution_model)
+from .rhythm_roles import extract_rhythm_roles
 from .rewards_hier import DEFAULT_DIM_WEIGHTS, discounted_failure_costs, score_diminution_rollout
 from .skeleton import N_NOTES, diminution_order, piece_beat_data
 from .train import _repo_root, _shift_ok
@@ -51,8 +54,11 @@ def _sample_top_p(logits: torch.Tensor, temp: float, top_p: float,
 
 
 def _prepare_dim_prompt(p: dict, bd: dict, ctx: int, prompt_bars: int,
-                        gen_bars: int, rng: np.random.Generator, shift: int = 0, voice_order="top_down"):
+                        gen_bars: int, rng: np.random.Generator, shift: int = 0,
+                        voice_order="top_down", next_features: dict | None = None):
     """Build interleaved prompt + target bars [start_bar .. start_bar + prompt_bars + gen_bars)."""
+    nf_spec = next_features or NEXT_FEATURES
+    use_rrole = "rhythm_role" in nf_spec
     n_bars = len(bd["bar_beats"])
     tot_bars = prompt_bars + gen_bars
     if n_bars < tot_bars + 2:
@@ -77,26 +83,29 @@ def _prepare_dim_prompt(p: dict, bd: dict, ctx: int, prompt_bars: int,
     Lp = len(pre)
     pre_cur = {k: np.zeros(Lp, dtype=np.int64) for k in CUR_FEATURES}
     pre_cur["seg"][:] = pre_seg
-    pre_next = {k: np.zeros(Lp, dtype=np.int64) for k in NEXT_FEATURES}
+    pre_next = {k: np.zeros(Lp, dtype=np.int64) for k in nf_spec}
 
     chunks = [(np.array(pre, dtype=np.int64), np.zeros(Lp, dtype=np.int64),
                pre_cur, pre_next, "prefix", -1)]
 
     # Emit [SKEL k0], then for each bar k in [k0 .. k_end-1]: [SKEL k+1] (if < n_bars) + [MUSIC k]
-    ch0 = _bar_skel_chunk(p, bd, k0, plan=True, voice_order=voice_order)
+    ch0 = _bar_skel_chunk(p, bd, k0, plan=True, voice_order=voice_order,
+                          next_features=nf_spec, use_rrole=use_rrole)
     chunks.append((ch0[0], ch0[1], ch0[2], ch0[3], "skel", k0))
     for k in range(k0, k_end):
         if k + 1 < n_bars:
-            chs = _bar_skel_chunk(p, bd, k + 1, plan=True, voice_order=voice_order)
+            chs = _bar_skel_chunk(p, bd, k + 1, plan=True, voice_order=voice_order,
+                                  next_features=nf_spec, use_rrole=use_rrole)
             chunks.append((chs[0], chs[1], chs[2], chs[3], "skel", k + 1))
-        chm = _bar_music_chunk(p, bd, k, plan=True, voice_order=voice_order)
+        chm = _bar_music_chunk(p, bd, k, plan=True, voice_order=voice_order,
+                               next_features=nf_spec, use_rrole=use_rrole)
         chunks.append((chm[0], chm[1], chm[2], chm[3], "music", k))
 
     # Concatenate and record bar-chunk slices
     seq = np.concatenate([c[0] for c in chunks])
     attr = np.concatenate([c[1] for c in chunks])
     cf = {k: np.concatenate([c[2][k] for c in chunks]) for k in CUR_FEATURES}
-    nf = {k: np.concatenate([c[3][k] for c in chunks]) for k in NEXT_FEATURES}
+    nf = {k: np.concatenate([c[3][k] for c in chunks]) for k in nf_spec}
     if len(seq) > ctx + 1:
         return None
 
@@ -156,6 +165,7 @@ def rollout_diminution_group(
     temp: float,
     top_p: float,
     g_rng: torch.Generator,
+    voice_scorer=None,
 ):
     """Roll out G parallel unmasked Stage 3 16th-note continuations with KV-cache."""
     model.eval()
@@ -305,9 +315,15 @@ def rollout_diminution_group(
     forced_dead_ends = []
     forbidden_or_harmony_events = []
     failure_cost = np.zeros((G, T - 1), dtype=np.float32)
+    voice_credit = np.zeros_like(failure_cost) if voice_scorer is not None else None
     # Position j-1 predicts token j. Include forced MUSIC positions in the
     # timeline, but never train on those positions or on SKEL targets.
     music_targets = np.concatenate([np.arange(a - 1, b - 1) for _, a, b in music_spans])
+    motif_prefix = MotifHistory(nv, bar_steps)
+    prefix = p["grid"][:s0_gen]
+    if shift:
+        prefix = np.where((prefix >= NOTE0) & (prefix < NOTE0 + N_NOTES), prefix + shift, prefix)
+    motif_prefix.observe(prefix)
     for i in range(G):
         grid_i = np.concatenate([seq_np[i, a:b].reshape(-1, nv)[:, inv_order] for _, a, b in music_spans], axis=0)
         events = np.zeros_like(grid_i, dtype=np.float32)
@@ -318,8 +334,16 @@ def rollout_diminution_group(
             keys=keys_win, skel_tok=sk_win, starts_b=starts_win,
             forced_mask=forced_win, chords=bd["feats_b"]["chord"][b0_all:b1_all],
             pedals=bd["feats_b"]["pedal"][b0_all:b1_all],
-            failure_events=events, last_voice=order[-1],
+            failure_events=events, last_voice=order[-1], motif_prefix=motif_prefix,
         )
+        if voice_scorer is not None:
+            win = slice(s0_all, s1_all)
+            credit, valid = voice_scorer.local_rewards(
+                grid_i, gen_off, beat_steps, p["feats"]["sub"][win], p["feats"]["beat"][win],
+                p["role"][win], p["to_cad"][win], forced_win,
+            )
+            voice_credit[i, music_targets] = credit[:, order].flatten()
+            comps["voice_leading"] = float(credit[valid].mean()) if valid.any() else 0.0
         failure_cost[i, music_targets] = discounted_failure_costs(events, order, beat_steps)
         forced_dead_ends.append(np.count_nonzero(events == 2))
         forbidden_or_harmony_events.append(np.count_nonzero(events > 0))
@@ -335,6 +359,7 @@ def rollout_diminution_group(
         "free_mask": free_mask,
         "hold_allowed": hold_allowed,
         "failure_cost": torch.from_numpy(failure_cost).to(dev),
+        "voice_credit": torch.from_numpy(voice_credit).to(dev) if voice_credit is not None else None,
         "forced_dead_ends": forced_dead_ends,
         "failure_events": forbidden_or_harmony_events,
         "rewards": np.array(rewards, dtype=np.float32),
@@ -351,6 +376,7 @@ def grpo_dim_loss(
     clip_eps: float,
     kl_beta: float,
     sft_alpha: float,
+    voice_weight: float = 0.0,
 ):
     """Compute Stage 3 GRPO clipped surrogate + Schulman KL + SFT Bach anchor."""
     seq = roll["seq"]
@@ -403,6 +429,12 @@ def grpo_dim_loss(
     risk = roll["failure_cost"][:, fm]
     adv_e = adv[:, None] - (risk - risk.mean(dim=0, keepdim=True))
 
+    if voice_weight and roll["voice_credit"] is not None:
+        # Independent of the global advantage: each free note gets feedback
+        # only from completed windows involving that voice, relative to peers.
+        local = roll["voice_credit"][:, fm]
+        adv_e = adv_e + voice_weight * (local - local.mean(dim=0, keepdim=True))
+
     ratio = torch.exp((new_lp - old_lp).clamp(-8.0, 8.0))
     s1 = ratio * adv_e
     s2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * adv_e
@@ -429,7 +461,8 @@ def grpo_dim_loss(
 
 
 @torch.no_grad()
-def evaluate_dim_val(model, val_items: list[dict], G: int, dev: str, seed: int = 123):
+def evaluate_dim_val(model, val_items: list[dict], G: int, dev: str, seed: int = 123,
+                     voice_scorer=None):
     g_rng = torch.Generator(device=dev)
     g_rng.manual_seed(seed)
     all_r = []
@@ -439,7 +472,8 @@ def evaluate_dim_val(model, val_items: list[dict], G: int, dev: str, seed: int =
     comp_sums: dict[str, float] = {}
     n_tot = 0
     for it in val_items:
-        roll = rollout_diminution_group(model, it, G, dev, temp=0.85, top_p=0.95, g_rng=g_rng)
+        roll = rollout_diminution_group(model, it, G, dev, temp=0.85, top_p=0.95, g_rng=g_rng,
+                                       voice_scorer=voice_scorer)
         all_r.extend(roll["rewards"].tolist())
         dead_ends.extend(roll["forced_dead_ends"])
         failures.extend(roll["failure_events"])
@@ -475,6 +509,9 @@ def main():
     ap.add_argument("--top-p", type=float, default=0.95)
     ap.add_argument("--eval-every", type=int, default=50)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--voice-scorer", type=Path, help="Frozen matched-pair voice-leading scorer")
+    ap.add_argument("--voice-weight", type=float, default=1.0, help="Weight of group-relative local phrase credit")
+    ap.add_argument("--save-final", action="store_true", help="Save the fixed-budget final policy for matched experiments")
     args = ap.parse_args()
 
     dev = "cuda" if torch.cuda.is_available() else "cpu"
@@ -483,13 +520,21 @@ def main():
     rng = np.random.default_rng(args.seed)
 
     model, ck = load_diminution_model(root / args.base, dev)
+    nf_spec = {k: emb.num_embeddings for k, emb in model.next_feat.items()}
+    has_rrole = "rhythm_role" in nf_spec
     ref_model = copy.deepcopy(model).eval()
     for p_param in ref_model.parameters():
         p_param.requires_grad_(False)
     ctx = int(model.ctx)
 
     t0 = time.time()
-    corpus = load_corpus(root, baroque=True, labels=True)
+    voice_scorer = None
+    if args.voice_scorer:
+        scorer_ck = torch.load(root / args.voice_scorer, map_location=dev, weights_only=True)
+        voice_scorer = VoiceLeadingScorer().to(dev).eval()
+        voice_scorer.load_state_dict(scorer_ck["state"])
+        voice_scorer.requires_grad_(False)
+    corpus = load_corpus(root, baroque=True, labels=True, splits=("train", "validation"))
     train_pairs, val_pairs = [], []
     train_weights = []
     for p in corpus:
@@ -498,9 +543,16 @@ def main():
         bd = piece_beat_data(p)
         if len(bd["bar_beats"]) < args.prompt_bars + args.gen_bars + 2:
             continue
+        if has_rrole:
+            _, step_rr = extract_rhythm_roles(p["grid"], bd)
+            p["rhythm_role"] = step_rr
         if p["split"] == "train":
+            if has_rrole and p.get("corpus") == "chorale":
+                continue
             train_pairs.append((p, bd))
-            w = 2.0 if p.get("corpus") == "fugue" else (0.6 if p.get("corpus") == "chorale" else 1.0)
+            w = 3.0 if (has_rrole and p.get("corpus") == "fugue") else (
+                2.0 if p.get("corpus") == "fugue" else (0.6 if p.get("corpus") == "chorale" else 1.0)
+            )
             train_weights.append(w)
         else:
             val_pairs.append((p, bd))
@@ -511,7 +563,8 @@ def main():
     val_fugues = [(p, bd) for p, bd in val_pairs if p.get("corpus") == "fugue"]
     val_items = []
     for p, bd in (val_fugues + val_pairs)[:24]:
-        it = _prepare_dim_prompt(p, bd, ctx, args.prompt_bars, args.gen_bars, val_rng, shift=0, voice_order=model.voice_order)
+        it = _prepare_dim_prompt(p, bd, ctx, args.prompt_bars, args.gen_bars, val_rng,
+                                 shift=0, voice_order=model.voice_order, next_features=nf_spec)
         if it is not None:
             val_items.append(it)
         if len(val_items) >= 14:
@@ -533,9 +586,10 @@ def main():
     g_rng = torch.Generator(device=dev)
     g_rng.manual_seed(args.seed + 1)
 
-    base_val = evaluate_dim_val(model, val_items, G=3, dev=dev)
+    base_val = evaluate_dim_val(model, val_items, G=3, dev=dev, voice_scorer=voice_scorer)
     log({"event": "start", "stage": "diminution_grpo", "base": args.base,
          "train_pieces": len(train_pairs), "val_prompts": len(val_items),
+         "voice_scorer": str(args.voice_scorer), "voice_weight": args.voice_weight if voice_scorer else 0,
          "weights": DEFAULT_DIM_WEIGHTS, "val_step0": base_val})
 
     best_val = base_val["selection_score"]
@@ -564,7 +618,8 @@ def main():
                 if not _shift_ok(p, sh):
                     sh = 0
                 item = _prepare_dim_prompt(
-                    p, bd, ctx, args.prompt_bars, args.gen_bars, rng, shift=sh, voice_order=model.voice_order
+                    p, bd, ctx, args.prompt_bars, args.gen_bars, rng,
+                    shift=sh, voice_order=model.voice_order, next_features=nf_spec,
                 )
                 if item is not None:
                     break
@@ -572,12 +627,12 @@ def main():
                 continue
 
             roll = rollout_diminution_group(
-                model, item, args.group_size, dev, args.temp, args.top_p, g_rng
+                model, item, args.group_size, dev, args.temp, args.top_p, g_rng, voice_scorer
             )
             model.train()
             loss, info = grpo_dim_loss(
                 model, ref_model, roll, item, dev,
-                args.clip_eps, args.kl_beta, args.sft_alpha,
+                args.clip_eps, args.kl_beta, args.sft_alpha, args.voice_weight,
             )
             (loss / args.prompts_per_step).backward()
             step_r.append(float(roll["rewards"].mean()))
@@ -602,16 +657,19 @@ def main():
             })
 
         if step % args.eval_every == 0 or step == args.steps:
-            val_m = evaluate_dim_val(model, val_items, G=3, dev=dev)
+            val_m = evaluate_dim_val(model, val_items, G=3, dev=dev, voice_scorer=voice_scorer)
             improved = val_m["selection_score"] > best_val
-            if improved:
-                best_val = val_m["selection_score"]
+            best_val = max(best_val, val_m["selection_score"])
+            save = step == args.steps if args.save_final else improved
+            if save:
                 best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
                 ck_out = dict(ck)
                 ck_out["state"] = best_state
-                ck_out["grpo"] = {"base": args.base, "step": step, "val": val_m, "base_val": base_val}
+                ck_out["grpo"] = {"base": args.base, "step": step, "val": val_m, "base_val": base_val,
+                                  "voice_scorer": str(args.voice_scorer), "voice_weight": args.voice_weight if voice_scorer else 0,
+                                  "selection": "final" if args.save_final else "validation"}
                 torch.save(ck_out, out_path)
-            log({"event": "eval", "step": step, "val": val_m, "best_val": round(best_val, 4), "saved": improved})
+            log({"event": "eval", "step": step, "val": val_m, "best_val": round(best_val, 4), "saved": save})
 
     if not out_path.exists():
         ck_out = dict(ck)

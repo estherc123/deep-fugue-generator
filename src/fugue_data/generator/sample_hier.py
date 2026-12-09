@@ -24,13 +24,21 @@ Stage 3 (`generate_diminution`):
 
 from __future__ import annotations
 
+from bisect import bisect_right
+
 import numpy as np
 import torch
 
+from .countersubject import (cs_best_octave_shift, cs_invention_cost,
+                             cs_return_cost, cs_skeleton_invention_cost,
+                             cs_skeleton_return_cost, cs_source_span,
+                             cs_transpose_pitch)
 from .encode import (MIDI_HI, MIDI_LO, NOTE0, SEG, STOI, VOCAB, prefix_tokens)
 from .labels import QUAL_NAMES, QUALS
+from .motif_history import MotifHistory
 from .model_diminution import CUR_FEATURES, NEXT_FEATURES, SEG_SKEL
-from .rewards_hier import _zero_shift_periodic_loops
+from .rhythm_roles import plan_complementary_rhythm_roles, rrole_adherence_cost
+from .rewards_hier import _zero_shift_periodic_loops, classify_seventh_resolutions
 from .rules_select import bar_harmony_cost, bar_score_v2, piece_meta_v2
 from .sample import (ParallelMask, _diatonic, _in_scale, chord_bias_table, key_bias_table,
                      out_of_key_table, plan_tokens)
@@ -71,6 +79,155 @@ _HAS_SEMITONE = np.array(
     [any(((m >> p) & 1) and ((m >> ((p + 1) % 12)) & 1) for p in range(12)) for m in range(4096)],
     dtype=bool,
 )
+
+
+def _final_chord_third_pc(final_chord: dict | None) -> int | None:
+    """Return the planned third pitch class of ``final_chord`` (major/Picardy or minor)."""
+    if not final_chord:
+        return None
+    pcs = final_chord.get("pcs")
+    bass = final_chord.get("bass")
+    if not pcs or not bass:
+        return None
+    b_pc = next(iter(bass))
+    for pc in pcs:
+        if (int(pc) - int(b_pc)) % 12 in (3, 4):
+            return int(pc) % 12
+    return None
+
+
+def _cadence_beat_maps(
+    p: dict, starts: np.ndarray, tonic: int
+) -> tuple[dict[int, tuple[int, int]], dict[int, tuple[int, int, str]]]:
+    """Map pre-cadence dominant beat -> ``(cad_lt, cad_kt)`` and cadence resolution beat -> ``(cad_kt, cad_lt, ctype)``."""
+    dom_lt_b: dict[int, tuple[int, int]] = {}
+    res_b: dict[int, tuple[int, int, str]] = {}
+    form = p.get("form") or {}
+    cads = form.get("cadences") or []
+    fc = p.get("final_chord")
+    fc_from = int(fc["from"]) if fc and "from" in fc else None
+    B = len(starts)
+    if B == 0:
+        return dom_lt_b, res_b
+    for cad in cads:
+        ctype = str(cad.get("type", ""))
+        if ctype not in ("PAC", "DC", "final"):
+            continue
+        key_info = cad.get("key")
+        rel_t = int(key_info[0]) if key_info else 0
+        cad_kt = (int(tonic) + rel_t) % 12
+        cad_lt = (cad_kt + 11) % 12
+        st = int(cad.get("step", 0))
+        if ctype == "final" and fc_from is not None:
+            st = min(st, fc_from)
+        bi_res = int(np.searchsorted(starts, st, side="left"))
+        if bi_res >= B:
+            bi_res = B - 1
+        res_b[bi_res] = (cad_kt, cad_lt, ctype)
+        if bi_res - 1 >= 0:
+            dom_lt_b[bi_res - 1] = (cad_lt, cad_kt)
+    return dom_lt_b, res_b
+
+
+def _cadence_and_resolution_bar_cost(
+    grid: np.ndarray,
+    a: int,
+    b: int,
+    starts: np.ndarray,
+    beat_steps: int,
+    tonic: int,
+    cad_dom_lt_s: dict[int, tuple[int, int]],
+    final_chord: dict | None,
+    fc_third: int | None,
+    plan_chord_s: list[set[int] | None],
+    plan_sev_s: list[set[int] | None],
+    plan_dom7_s: list[bool],
+    forced: np.ndarray | None = None,
+) -> float:
+    """Bar-selection cost enforcing pre-cadence leading tone, Baroque 7th resolution
+    (accepting direct_down, orn/arp down, common_tone, passing_up, and transferred,
+    while heavily penalizing truly unresolved 7ths), and final-chord planned third."""
+    T, nv = grid.shape
+    rest = STOI["REST"]
+    cost = 0.0
+
+    # Sounding pitches over [0, b) so classify_seventh_resolutions has full context
+    cur = np.full(nv, -1, dtype=np.int32)
+    snd_full = np.full((b, nv), -1, dtype=np.int32)
+    for t in range(b):
+        for v in range(nv):
+            tk = int(grid[t, v])
+            if tk == rest:
+                cur[v] = -1
+            elif NOTE0 <= tk < NOTE0 + N_NOTES:
+                cur[v] = MIDI_LO + tk - NOTE0
+        snd_full[t] = cur
+
+    # 1. Pre-cadence dominant beat must contain the cadence leading tone!
+    for s_dom, (cad_lt, _) in cad_dom_lt_s.items():
+        if a <= s_dom < b:
+            row = snd_full[s_dom]
+            has_lt = any(int(m) >= 0 and (int(m) % 12) == cad_lt for m in row)
+            if not has_lt:
+                cost += 12.0
+
+    # 2. Final chord must contain the planned third (at onset and at piece end)!
+    if final_chord is not None and fc_third is not None:
+        fc_from = int(final_chord["from"])
+        for check_s in (fc_from, T - 1):
+            if a <= check_s < b:
+                row = snd_full[check_s]
+                has_3 = any(int(m) >= 0 and (int(m) % 12) == fc_third for m in row)
+                if not has_3:
+                    cost += 15.0
+
+    # 3. Chordal 7th Baroque resolution quality across [max(0, a - beat_steps), b)
+    #    (looking 1 beat back catches 7ths on the previous bar's final beat resolving into bar [a, b)!)
+    eval_a = max(0, a - beat_steps)
+    fixed_m = (forced[:b] >= 0) if forced is not None else None
+    sev_events = classify_seventh_resolutions(
+        grid[:b], snd_full, eval_a, b, starts, beat_steps, tonic,
+        plan_chord_s=plan_chord_s, plan_sev_s=plan_sev_s, plan_dom7_s=plan_dom7_s,
+        forced_mask=fixed_m,
+    )
+    for _, _, cat_s, is_dom_s, _ in sev_events:
+        if cat_s == "direct_down":
+            cost -= 0.50
+        elif cat_s == "orn_or_arp_down":
+            cost -= 0.30
+        elif cat_s == "transferred":
+            cost -= 0.10
+        elif cat_s == "common_tone":
+            pass
+        elif cat_s == "passing_up":
+            if is_dom_s:
+                cost += 0.35
+        else:  # truly unresolved!
+            cost += 8.0
+    return cost
+
+
+def _recent_fast_steps(line, forced, s, max_gap):
+    """Count up to four connected stepwise intervals leading into a free choice."""
+    next_onset = s
+    next_pitch = None
+    count = 0
+    for t in range(s - 1, max(-1, s - 5 * max_gap - 1), -1):
+        token = int(line[t])
+        if next_onset - t > max_gap or forced[t] >= 0 or token == STOI["REST"]:
+            break
+        if token == STOI["HOLD"]:
+            continue
+        if not NOTE0 <= token < NOTE0 + N_NOTES:
+            break
+        if next_pitch is not None:
+            if not 1 <= abs(token - next_pitch) <= 2:
+                break
+            count += 1
+            if count == 4:
+                break
+        next_pitch, next_onset = token, t
+    return count
 
 
 def _top_p_sample(logits: torch.Tensor, temperature: float, top_p: float,
@@ -441,17 +598,22 @@ def generate_skeleton(
 
     plan_chord_b = [None] * B
     plan_triad_b = [None] * B
+    plan_sev_b = [None] * B
     plan_bass_b = [None] * B
     if "chord" in bd["feats_b"]:
         for b in range(B):
             fp, tp = _chord_pcs_of(int(bd["feats_b"]["chord"][b]), tonic)
             plan_chord_b[b] = fp
             plan_triad_b[b] = tp
+            if fp is not None and tp is not None and len(fp) >= 4 and len(tp) == 3:
+                plan_sev_b[b] = fp - tp
             bc = int(bd["feats_b"]["bass"][b]) if "bass" in bd["feats_b"] else 0
             if bc >= 2:
                 plan_bass_b[b] = (tonic + bc - 2) % 12
 
     final_chord = p.get("final_chord")
+    fc_third_s2 = _final_chord_third_pc(final_chord)
+    cad_dom_lt_b, cad_res_b = _cadence_beat_maps(p, bd["starts"], tonic)
     final_bar_b0 = None
     if final_chord is not None:
         fc_from = int(final_chord["from"])
@@ -543,11 +705,14 @@ def generate_skeleton(
                             if 0 <= vv < nv and forced_tok[bj, vv] < 0:
                                 skel_seq_at[(bj, vv)] = (src_b, j * d_s)
 
-    # Countersubject restatement map for Stage 2: (b, target_v) -> (src_b, src_v, shift)
-    skel_copy_at: dict[tuple[int, int], tuple[int, int, int]] = {}
+    # Countersubject restatement map for Stage 2: (b, target_v) -> (src_b, src_v, sh, src_step, dst_step)
+    cs_span_s2 = cs_source_span(p)
+    skel_copy_at: dict[tuple[int, int], tuple[int, int, int, int, int]] = {}
+    skel_copy_seg: dict[tuple[int, int], int] = {}
+    skel_copy_meta: list[dict] = []
     if p.get("copies"):
         starts_b = bd["starts"]
-        for q in p["copies"]:
+        for ci_q, q in enumerate(p["copies"]):
             tv_q = int(q["voice"])
             sv_q = int(q["src_voice"])
             s0_q = int(q["start"])
@@ -556,12 +721,42 @@ def generate_skeleton(
             sh_q = int(q["shift"])
             b0_q = int(np.searchsorted(starts_b, s0_q, side="left"))
             b1_q = int(np.searchsorted(starts_b, min(int(p["n_steps"]), s0_q + L_q), side="left"))
+            beats_q = []
             for bq in range(b0_q, min(B, b1_q)):
                 rel_st = int(starts_b[bq]) - s0_q
                 src_st = src0_q + rel_st
                 src_b = int(np.searchsorted(starts_b, src_st, side="left"))
                 if 0 <= src_b < bq and 0 <= tv_q < nv and 0 <= sv_q < nv and forced_tok[bq, tv_q] < 0:
-                    skel_copy_at[(bq, tv_q)] = (src_b, sv_q, sh_q)
+                    skel_copy_at[(bq, tv_q)] = (src_b, sv_q, sh_q, src_st, int(starts_b[bq]))
+                    skel_copy_seg[(bq, tv_q)] = ci_q
+                    beats_q.append((bq, src_b, src_st, int(starts_b[bq])))
+            skel_copy_meta.append({"voice": tv_q, "src_voice": sv_q, "shift": sh_q, "beats": beats_q})
+    skel_forced_at: dict[tuple[int, int], int] = {}
+    if skel_copy_meta:
+        starts_b = bd["starts"]
+        for bi_f in range(B):
+            st_f = int(starts_b[bi_f])
+            for wf in range(nv):
+                tf = int(forced_tok[bi_f, wf])
+                if NOTE0 <= tf < NOTE0 + N_NOTES:
+                    skel_forced_at[(st_f, wf)] = MIDI_LO + tf - NOTE0
+    skel_copy_shifts: list[dict[int, int]] = [{} for _ in range(n_tot)]
+
+    def _skel_resolve_shift(i_cand: int, b_cur: int, v_cur: int) -> int:
+        ci_q = skel_copy_seg[(b_cur, v_cur)]
+        cached = skel_copy_shifts[i_cand].get(ci_q)
+        if cached is not None:
+            return cached
+        mq = skel_copy_meta[ci_q]
+        src_oi_q = order.index(mq["src_voice"])
+        src_p = []
+        for _, src_b, src_st, dst_st in mq["beats"]:
+            st_q = int(toks[i_cand, pre_len + src_b * nv + src_oi_q])
+            if NOTE0 <= st_q < NOTE0 + N_NOTES:
+                src_p.append((src_st, dst_st, MIDI_LO + st_q - NOTE0))
+        sh_opt = cs_best_octave_shift(src_p, p, mq["shift"], mq["voice"], skel_forced_at, nv)
+        skel_copy_shifts[i_cand][ci_q] = sh_opt
+        return sh_opt
 
     stats = {"beats": B, "forced_beats": 0, "suspensions_gen": 0, "seq_beats": 0, "backtracks": 0}
     in_entry_step_s2 = np.zeros(int(p["n_steps"]), dtype=bool)
@@ -684,16 +879,16 @@ def generate_skeleton(
             # Soft pull toward returning countersubject (p["copies"]) on Stage 2 beats!
             sc_q = skel_copy_at.get((b, v))
             if sc_q is not None:
-                src_bq, src_vq, sh_q = sc_q
+                src_bq, src_vq, sh_q, src_stq, dst_stq = sc_q
                 src_oi = order.index(src_vq)
                 src_pos_q = pre_len + src_bq * nv + src_oi
-                step_bq = int(bd["starts"][b])
                 for i in range(n_tot):
                     st_q = int(toks[i, src_pos_q])
                     if NOTE0 <= st_q < NOTE0 + N_NOTES:
-                        m_q = _in_scale(MIDI_LO + st_q - NOTE0 + sh_q, sh_q, p, step_bq)
+                        sh_eff = _skel_resolve_shift(i, b, v)
+                        m_q = cs_transpose_pitch(MIDI_LO + st_q - NOTE0, p, src_stq, dst_stq, sh_eff)
                         if 36 <= m_q <= 86:
-                            logits[i, NOTE0 + m_q - MIDI_LO] += 4.2
+                            logits[i, NOTE0 + m_q - MIDI_LO] += 8.5
 
             # Per-sample lightweight contrapuntal masks (crossing + beat parallels + octave leap)
             for i in range(n_tot):
@@ -1045,11 +1240,70 @@ def generate_skeleton(
                         if not (ban | ban_sp).all():
                             ban |= ban_sp
 
-                # Final chord constraint
+                # Pre-cadence dominant beat: ensure the cadence leading tone is sounded!
+                if b in cad_dom_lt_b and v < nv - 1:
+                    cad_lt_b, _ = cad_dom_lt_b[b]
+                    has_lt_now = any((xm % 12) == cad_lt_b for xm in cur_m.values()) or any(
+                        w_f != v and forced_tok[b, w_f] >= NOTE0
+                        and ((MIDI_LO + int(forced_tok[b, w_f]) - NOTE0) % 12) == cad_lt_b
+                        for w_f in range(nv)
+                    )
+                    if not has_lt_now:
+                        is_last_free_upper = not any(
+                            order[oj2] < nv - 1 and forced_tok[b, order[oj2]] < 0
+                            for oj2 in range(oi + 1, nv)
+                        )
+                        is_lt_c = (cands_midi % 12) == cad_lt_b
+                        if is_last_free_upper:
+                            lt_ok = is_lt_c & ~ban
+                            if lt_ok.any():
+                                ban = ~lt_ok
+                            else:
+                                lt_soft = is_lt_c & (cands_midi >= 40) & (cands_midi <= 84)
+                                if lt_soft.any():
+                                    ban = ~lt_soft
+                            mask[i, rest] = float("-inf")
+                        else:
+                            logits[i, NOTE0:NOTE0 + N_NOTES][torch.tensor(is_lt_c, device=dev)] += 4.5
+
+                # Cadence resolution beat (PAC/final bass tonic; LT -> tonic resolution)
+                if b in cad_res_b:
+                    cad_kt_r, cad_lt_r, ctype_r = cad_res_b[b]
+                    if v == nv - 1 and ctype_r in ("PAC", "final"):
+                        is_kt_c = (cands_midi % 12) == cad_kt_r
+                        if (is_kt_c & ~ban).any():
+                            ban = ban | ~is_kt_c
+                        mask[i, rest] = float("-inf")
+                    elif pv is not None and (pv % 12) == cad_lt_r and v < nv - 1:
+                        res_up = (cands_midi == pv + 1)
+                        if (res_up & ~ban).any():
+                            ban = ban | ~res_up
+
+                # Final chord constraint (must keep the planned third!)
                 if final_bar_b0 is not None and b >= final_bar_b0:
                     ok_pc = final_chord["bass"] if v == nv - 1 else final_chord["pcs"]
                     in_fc = np.isin(cands_midi % 12, list(ok_pc))
                     ban = ~in_fc if (ban | ~in_fc).all() else (ban | ~in_fc)
+                    if v < nv - 1 and fc_third_s2 is not None:
+                        has_3_now = any((xm % 12) == fc_third_s2 for xm in cur_m.values()) or any(
+                            w_f != v and forced_tok[b, w_f] >= NOTE0
+                            and ((MIDI_LO + int(forced_tok[b, w_f]) - NOTE0) % 12) == fc_third_s2
+                            for w_f in range(nv)
+                        )
+                        if not has_3_now:
+                            is_3_c = (cands_midi % 12) == fc_third_s2
+                            is_last_free_upper = not any(
+                                order[oj2] < nv - 1 and forced_tok[b, order[oj2]] < 0
+                                for oj2 in range(oi + 1, nv)
+                            )
+                            if is_last_free_upper:
+                                ok3 = is_3_c & ~ban
+                                if ok3.any():
+                                    ban = ~ok3
+                                elif (is_3_c & (cands_midi >= 40) & (cands_midi <= 84)).any():
+                                    ban = ~(is_3_c & (cands_midi >= 40) & (cands_midi <= 84))
+                            else:
+                                logits[i, NOTE0:NOTE0 + N_NOTES][torch.tensor(is_3_c, device=dev)] += 3.5
                     mask[i, rest] = float("-inf")
                 # Exposition continuity: once a voice has finished its initial entry,
                 # it stays continuously active (no gaps) through the end of the exposition!
@@ -1089,7 +1343,8 @@ def generate_skeleton(
                     a_mask[i, 6] = float("-inf")
                     susp_oblig[i, v] = 1
                 else:
-                    susp_oblig[i, v] = 1 if (oi > 0 and ic_b_now in (10, 11)) else 0
+                    is_plan_sev = (plan_sev_b[b] is not None and (cm_now % 12) in plan_sev_b[b])
+                    susp_oblig[i, v] = 1 if (is_plan_sev or (oi > 0 and ic_b_now in (10, 11))) else 0
                     if b == 0 or not (NOTE0 <= tv_prev < NOTE0 + N_NOTES) or abs(tv_now - tv_prev) > 2:
                         a_mask[i, 3] = float("-inf")
                         a_mask[i, 4] = float("-inf")
@@ -1180,6 +1435,35 @@ def generate_skeleton(
                                            chord_b=bd["feats_b"].get("chord"),
                                            bass_b=bd["feats_b"].get("bass"),
                                            pedal_b=bd["feats_b"].get("pedal"))
+                    + cs_skeleton_invention_cost(raw_t[i], bd["starts"], last_sel_b, b + 1, cs_span_s2)
+                    + cs_skeleton_return_cost(
+                        raw_t[i], last_sel_b, b + 1, p, skel_copy_at,
+                        shift_override={
+                            k_ov: skel_copy_shifts[i][ci_ov]
+                            for k_ov, ci_ov in skel_copy_seg.items()
+                            if last_sel_b <= k_ov[0] < b + 1 and ci_ov in skel_copy_shifts[i]
+                        },
+                    )
+                    + sum(
+                        8.0 for b_d, (lt_d, _) in cad_dom_lt_b.items()
+                        if last_sel_b <= b_d < b + 1
+                        and not any(
+                            NOTE0 <= int(raw_t[i, b_d, w_d]) < NOTE0 + N_NOTES
+                            and ((MIDI_LO + int(raw_t[i, b_d, w_d]) - NOTE0) % 12) == lt_d
+                            for w_d in range(nv)
+                        )
+                    )
+                    + (
+                        12.0 if (
+                            final_bar_b0 is not None and fc_third_s2 is not None
+                            and last_sel_b <= final_bar_b0 < b + 1
+                            and not any(
+                                NOTE0 <= int(raw_t[i, final_bar_b0, w_d]) < NOTE0 + N_NOTES
+                                and ((MIDI_LO + int(raw_t[i, final_bar_b0, w_d]) - NOTE0) % 12) == fc_third_s2
+                                for w_d in range(nv)
+                            )
+                        ) else 0.0
+                    )
                     + 8.0 * float(phrase_dead_ends[i])
                     - select_lambda * lp_phrase[i]
                     for i in cands
@@ -1189,6 +1473,8 @@ def generate_skeleton(
                 toks[others, pre_len:pre_len + (b + 1) * nv] = toks[best, pre_len:pre_len + (b + 1) * nv]
                 attrs[others, pre_len:pre_len + (b + 1) * nv] = attrs[best, pre_len:pre_len + (b + 1) * nv]
                 susp_oblig[others] = susp_oblig[best]
+                for oi_c in others:
+                    skel_copy_shifts[int(oi_c)] = dict(skel_copy_shifts[int(best)])
             lp_phrase[:] = 0.0
             phrase_dead_ends[:] = 0
             last_sel_b = b + 1
@@ -1201,6 +1487,162 @@ def generate_skeleton(
     out_tok = toks[::K, pre_len:pre_len + B * nv].reshape(n_out, B, nv)[:, :, inv_order]
     out_attr = attrs[::K, pre_len:pre_len + B * nv].reshape(n_out, B, nv)[:, :, inv_order]
     return out_tok, out_attr, stats
+
+
+def _dim_seq_respects_obligation(
+    oblig: int,
+    oblig_hard: bool,
+    sev_target: int,
+    prev_pitch: int,
+    cand_pitch: int,
+    is_hold: bool = False,
+    on_beat: bool = False,
+    triad_pcs: set[int] | None = None,
+) -> bool:
+    """Never let sequence hard-copy bypass an active dissonance or chordal-7th obligation."""
+    if not oblig_hard and oblig <= 0 and sev_target < 0:
+        return True
+    if prev_pitch < 0:
+        return True
+    if is_hold:
+        if oblig_hard:
+            return False
+        if sev_target >= 0 and on_beat:
+            return triad_pcs is not None and (sev_target % 12) in triad_pcs
+        if oblig > 0 and on_beat:
+            return False
+        return True
+    if sev_target >= 0:
+        return (sev_target - 2) <= cand_pitch <= (sev_target - 1)
+    d = cand_pitch - prev_pitch
+    if oblig_hard or oblig == 2:
+        return -2 <= d <= -1
+    return 1 <= abs(d) <= 2
+
+
+def _offbeat_ook_ban(
+    cands: np.ndarray,
+    key_pcs: set[int] | None,
+    chord_pcs: set[int] | None,
+    next_beat_chord_pcs: set[int] | None,
+) -> np.ndarray:
+    """Ban unplanned out-of-key pitches on off-beats while allowing planned/approaching chord tones."""
+    if key_pcs is None:
+        return np.zeros(len(cands), dtype=bool)
+    ok = set(key_pcs)
+    if chord_pcs is not None:
+        ok |= chord_pcs
+    if next_beat_chord_pcs is not None:
+        ok |= next_beat_chord_pcs
+    return ~np.isin(cands % 12, list(ok))
+
+
+def _chromatic_crawl_ban(
+    cands: np.ndarray,
+    prev_pitch: int,
+    prev2_pitch: int,
+    chord_pcs: set[int] | None,
+) -> np.ndarray:
+    """Ban a 2nd consecutive same-direction semitone (e.g. G->G#->A or B->Bb->A)
+    unless the target pitch is a planned chord tone (preserving genuine Bach chromaticism)."""
+    ban = np.zeros(len(cands), dtype=bool)
+    if prev_pitch < 0 or prev2_pitch < 0:
+        return ban
+    d1 = prev_pitch - prev2_pitch
+    if abs(d1) != 1:
+        return ban
+    nxt = prev_pitch + d1
+    if chord_pcs is not None and (nxt % 12) in chord_pcs:
+        return ban
+    ban |= (cands == nxt)
+    return ban
+
+
+def _prebeat_trapped_diss_ban(
+    cands: np.ndarray,
+    diss_any: np.ndarray,
+    chord_pcs_now: set[int] | None,
+    chord_pcs_next: set[int] | None,
+    voice: int,
+    forced_next_pitches: list[tuple[int, int]] | None = None,
+) -> np.ndarray:
+    """On the subdivision right before a beat onset, ban attacking a dissonant/off-chord
+    pitch whose stepwise resolutions (+/-1 or +/-2) into the next beat's chord are all blocked
+    by compass, crossing, or m2/M7 clash with a forced voice on the next beat."""
+    if chord_pcs_next is None:
+        return np.zeros(len(cands), dtype=bool)
+    needs_res = diss_any.copy()
+    if chord_pcs_now is not None:
+        needs_res |= ~np.isin(cands % 12, list(chord_pcs_now))
+    if not needs_res.any():
+        return np.zeros(len(cands), dtype=bool)
+    nxt_list = list(chord_pcs_next)
+    forced_nxt = forced_next_pitches or []
+    has_step_res = np.zeros(len(cands), dtype=bool)
+    for delta in (-2, -1, 1, 2):
+        r = cands + delta
+        ok_r = (r >= 36) & (r <= 86) & np.isin(r % 12, nxt_list)
+        for wf, mf in forced_nxt:
+            if wf < voice:
+                ok_r &= (r <= mf)
+            elif wf > voice:
+                ok_r &= (r >= mf)
+            ok_r &= ~np.isin(np.abs(r - mf) % 12, (1, 11))
+        has_step_res |= ok_r
+    return needs_res & (~has_step_res)
+
+
+def _oblig_non_seventh_ban(
+    cands: np.ndarray,
+    prev_pitch: int,
+    oblig: int,
+    base_ban: np.ndarray,
+    on_beat: bool,
+    chord_pcs: set[int] | None,
+) -> np.ndarray | None:
+    """Return a non-7th stepwise-resolution mask that never overrides beat-onset chord adherence.
+
+    Returns None when enforcing stepwise resolution would wipe out all planned chord tones on a beat onset.
+    """
+    d_ob = cands - prev_pitch
+    down = ~((d_ob >= -2) & (d_ob <= -1))
+    step = ~((np.abs(d_ob) >= 1) & (np.abs(d_ob) <= 2))
+    chord_ban = (~np.isin(cands % 12, list(chord_pcs))) if (on_beat and chord_pcs is not None) else None
+    if oblig == 2:
+        if chord_ban is not None:
+            if not (base_ban | down | chord_ban).all():
+                return down
+            if not (base_ban | step | chord_ban).all():
+                return step
+            return None
+        if not (base_ban | down).all():
+            return down
+        return step if not (base_ban | step).all() else None
+    if chord_ban is not None:
+        return step if not (base_ban | step | chord_ban).all() else None
+    return step if not (base_ban | step).all() else None
+
+
+def forced_tokens_for_piece(p: dict) -> np.ndarray:
+    """(n_steps, nv) forced 16th-note tokens: pinned entries/pedals plus pre-entry silence.
+
+    Shared between Stage 3 decoding, post-hoc repair, auditing, and the saved
+    ``forced.npy`` so protected cells (including silence before each voice's
+    first exposition entry) stay identical everywhere.
+    """
+    n, nv = int(p["n_steps"]), int(p["nv"])
+    rest = STOI["REST"]
+    forced = plan_tokens(p) if p.get("has_plan") else np.full((n, nv), -1, dtype=np.int64)
+    if p.get("form") and p["form"].get("entries"):
+        first_in: dict[int, int] = {}
+        for e in p["form"]["entries"]:
+            v = int(e["voice"])
+            if 0 <= v < nv:
+                first_in[v] = min(first_in.get(v, n), int(e["start"]))
+        for v, s_in in first_in.items():
+            sil = (np.arange(n) < s_in) & (forced[:, v] < 0)
+            forced[sil, v] = rest
+    return forced
 
 
 @torch.no_grad()
@@ -1220,6 +1662,7 @@ def generate_diminution(
     skel_adherence_w: float = 1.5,
     seed: int = 0,
     bd: dict | None = None,
+    motif_timing_weight: float = 0.5,
 ) -> tuple[np.ndarray, dict]:
     """Elaborate beat skeleton (B, nv) into full 16th-note grid (n_samples, n_steps, nv).
 
@@ -1242,6 +1685,19 @@ def generate_diminution(
     tonic = int(p["tonic"])
     use_plan = bool(p.get("has_plan"))
 
+    # Forced 16th tokens (subject entries, pedals, exposition pre-entry silence)
+    forced = forced_tokens_for_piece(p)
+
+    # Path 1: Per-bar per-voice complementary rhythmic roles when supported by model
+    nf_spec = {k: emb.num_embeddings for k, emb in model.next_feat.items()}
+    has_rrole = "rhythm_role" in nf_spec
+    if has_rrole:
+        rrole_s = p["rhythm_role"] if "rhythm_role" in p else plan_complementary_rhythm_roles(p, bd_use, forced)
+        p_chunk = {**p, "rhythm_role": rrole_s}
+    else:
+        rrole_s = None
+        p_chunk = p
+
     # Prefix
     pre = prefix_tokens(p, tonic, use_plan)
     pre_seg = [SEG["prefix"]] * len(pre)
@@ -1256,22 +1712,13 @@ def generate_diminution(
     pre_attr = np.zeros(Lp, dtype=np.int64)
     pre_cf = {k: np.zeros(Lp, dtype=np.int64) for k in CUR_FEATURES}
     pre_cf["seg"][:] = pre_seg
-    pre_nf = {k: np.zeros(Lp, dtype=np.int64) for k in NEXT_FEATURES}
+    pre_nf = {k: np.zeros(Lp, dtype=np.int64) for k in nf_spec}
 
     # Precompute all bar [SKEL] chunks and [MUSIC] feature templates
-    skel_chunks = [_bar_skel_chunk(p, bd_use, k, plan=True, voice_order=model.voice_order) for k in range(n_bars)]
-    music_chunks = [_bar_music_chunk(p, bd_use, k, plan=True, voice_order=model.voice_order) for k in range(n_bars)]
-
-    # Forced 16th tokens (subject entries, pedals, exposition silence)
-    forced = plan_tokens(p) if p.get("has_plan") else np.full((n, nv), -1, dtype=np.int64)
-    if p.get("form") and p["form"].get("entries"):
-        first_in = {}
-        for e in p["form"]["entries"]:
-            v = int(e["voice"])
-            first_in[v] = min(first_in.get(v, n), int(e["start"]))
-        for v, s_in in first_in.items():
-            sil = (np.arange(n) < s_in) & (forced[:, v] < 0)
-            forced[sil, v] = rest
+    skel_chunks = [_bar_skel_chunk(p_chunk, bd_use, k, plan=True, voice_order=model.voice_order,
+                                   next_features=nf_spec, use_rrole=has_rrole) for k in range(n_bars)]
+    music_chunks = [_bar_music_chunk(p_chunk, bd_use, k, plan=True, voice_order=model.voice_order,
+                                     next_features=nf_spec, use_rrole=has_rrole) for k in range(n_bars)]
 
     # Rule checker & ParallelMask setup (owner's standing hard safety rules only!)
     beat_steps = int(bd_use["beat_steps"])
@@ -1291,6 +1738,8 @@ def generate_diminution(
     has_chords = "chord" in p and bool((p["chord"] >= 2).any())
     plan_chord_s = [None] * n
     plan_triad_s = [None] * n
+    plan_sev_s = [None] * n
+    plan_dom7_s = [False] * n
     plan_bass_s = [None] * n
     if has_chords:
         for ss in range(n):
@@ -1299,10 +1748,18 @@ def generate_diminution(
                 qi = (cc - 2) // 12
                 rr = (cc - 2) % 12
                 if qi < len(QUAL_NAMES):
-                    ivs = QUALS[QUAL_NAMES[qi]]
-                    plan_chord_s[ss] = {(tonic + rr + t) % 12 for t in ivs}
-                    plan_triad_s[ss] = {(tonic + rr + t) % 12 for t in ivs[:3]}
+                    qn_ss = QUAL_NAMES[qi]
+                    ivs = QUALS[qn_ss]
+                    cp_ss = {(tonic + rr + t) % 12 for t in ivs}
+                    tp_ss = {(tonic + rr + t) % 12 for t in ivs[:3]}
+                    plan_chord_s[ss] = cp_ss
+                    plan_triad_s[ss] = tp_ss
+                    if len(cp_ss) >= 4 and len(tp_ss) == 3:
+                        plan_sev_s[ss] = cp_ss - tp_ss
+                        plan_dom7_s[ss] = (qn_ss == "dom7")
         pm.triad_at = plan_triad_s
+        pm.chord_pcs_at = plan_chord_s
+        pm.chord_seventh_at = plan_sev_s
     if "bass" in p and bool((p["bass"] >= 2).any()):
         for ss in range(n):
             bc_s = int(p["bass"][ss])
@@ -1314,6 +1771,13 @@ def generate_diminution(
             kt_s, kmin_s = key_abs[ss]
             sc_ivs = (0, 2, 3, 5, 7, 8, 9, 10, 11) if kmin_s else (0, 2, 4, 5, 7, 9, 11)
             plan_key_s[ss] = {(kt_s + x) % 12 for x in sc_ivs}
+    next_beat_chord_s = [None] * n
+    starts_list = [int(x) for x in starts]
+    if has_chords and starts_list:
+        for ss in range(n):
+            nb_i = bisect_right(starts_list, ss)
+            if nb_i < len(starts_list):
+                next_beat_chord_s[ss] = plan_chord_s[starts_list[nb_i]]
     kb_dim = None
     cb_dim = None
     if "key" in p and bool((p["key"] > 0).any()):
@@ -1348,6 +1812,10 @@ def generate_diminution(
                         next_forced[ss, v] = m_f
 
     final_chord = p.get("final_chord")
+    fc_third_s3 = _final_chord_third_pc(final_chord)
+    cad_dom_lt_b3, cad_res_b3 = _cadence_beat_maps(p, starts, tonic)
+    cad_dom_lt_s = {int(starts[bi_d]): val for bi_d, val in cad_dom_lt_b3.items() if bi_d < len(starts)}
+    cad_res_s = {int(starts[bi_r]): val for bi_r, val in cad_res_b3.items() if bi_r < len(starts)}
     meta = piece_meta_v2(p)
     grid = np.full((n_tot, n, nv), rest, dtype=np.int64)
     grid[:, :prompt_steps] = p["grid"][:prompt_steps]
@@ -1426,20 +1894,57 @@ def generate_diminution(
                     if 0 <= vv < nv and forced[ss_q, vv] < 0:
                         dim_seq_at[(ss_q, vv)] = (src_s, j * d_s, ss_q == seg_a)
 
-    # Countersubject restatement map for Stage 3: (s, target_v) -> (src_s, src_v, shift, is_start)
+    # Countersubject source span (Entry 2) and restatement map for Stage 3
+    cs_span_s3 = cs_source_span(p)
     dim_copy_at: dict[tuple[int, int], tuple[int, int, int, bool]] = {}
-    for q in p.get("copies") or []:
+    dim_copy_seg: dict[tuple[int, int], int] = {}
+    dim_copy_meta: list[dict] = []
+    for ci_q, q in enumerate(p.get("copies") or []):
         tv_q = int(q["voice"])
         sv_q = int(q["src_voice"])
         s0_q = int(q["start"])
         src0_q = int(q["src_start"])
         L_q = int(q["length"])
         sh_q = int(q["shift"])
+        steps_q = []
         for off_q in range(L_q):
             sq = s0_q + off_q
             src_sq = src0_q + off_q
             if 0 <= src_sq < sq < n and 0 <= tv_q < nv and 0 <= sv_q < nv and forced[sq, tv_q] < 0:
                 dim_copy_at[(sq, tv_q)] = (src_sq, sv_q, sh_q, off_q == 0)
+                dim_copy_seg[(sq, tv_q)] = ci_q
+                steps_q.append((src_sq, sq))
+        dim_copy_meta.append({"voice": tv_q, "src_voice": sv_q, "shift": sh_q, "steps": steps_q})
+    dim_forced_at: dict[tuple[int, int], int] = {}
+    if dim_copy_meta:
+        # Sounding forced pitch at every step for crossing-free CS octave selection
+        cur_f = [-1] * nv
+        for sf_i in range(n):
+            for wf in range(nv):
+                tf = int(forced[sf_i, wf])
+                if tf < 0 or tf == rest:
+                    cur_f[wf] = -1
+                elif NOTE0 <= tf < NOTE0 + N_NOTES:
+                    cur_f[wf] = MIDI_LO + tf - NOTE0
+                if cur_f[wf] >= 0:
+                    dim_forced_at[(sf_i, wf)] = cur_f[wf]
+    dim_copy_shifts: list[dict[int, int]] = [{} for _ in range(n_tot)]
+
+    def _dim_resolve_shift(i_cand: int, s_cur: int, v_cur: int) -> int:
+        ci_q = dim_copy_seg[(s_cur, v_cur)]
+        cached = dim_copy_shifts[i_cand].get(ci_q)
+        if cached is not None:
+            return cached
+        mq = dim_copy_meta[ci_q]
+        sv_q = mq["src_voice"]
+        src_p = []
+        for src_sq, dst_sq in mq["steps"]:
+            tk_q = int(grid[i_cand, src_sq, sv_q])
+            if NOTE0 <= tk_q < NOTE0 + N_NOTES:
+                src_p.append((src_sq, dst_sq, MIDI_LO + tk_q - NOTE0))
+        sh_opt = cs_best_octave_shift(src_p, p, mq["shift"], mq["voice"], dim_forced_at, nv)
+        dim_copy_shifts[i_cand][ci_q] = sh_opt
+        return sh_opt
 
     # Baroque Fortspinnung (self-motivic 1-beat figure memory per candidate & voice)
     # Each voice remembers its own clean free 1-beat figures from the last 4 bars
@@ -1552,9 +2057,9 @@ def generate_diminution(
         xa_np = np.concatenate(attr_list, axis=1)
         cf_all = {fk: np.concatenate([c[fk] for c in cf_list]) for fk in CUR_FEATURES}
         # For next_fx: position i gets nf[i+1], and the final position gets target (cur_s, cur_v)!
-        nf_cat = {fk: np.concatenate([c[fk] for c in nf_list]) for fk in NEXT_FEATURES}
+        nf_cat = {fk: np.concatenate([c[fk] for c in nf_list]) for fk in nf_spec}
         nf_shifted = {}
-        for fk in NEXT_FEATURES:
+        for fk in nf_spec:
             tgt_val = np.array([mc_k[3][fk][rel_len]], dtype=np.int64)
             nf_shifted[fk] = np.concatenate([nf_cat[fk][1:], tgt_val])
 
@@ -1579,6 +2084,8 @@ def generate_diminution(
             if s0 < prompt_steps:
                 continue
             for v in range(nv):
+                if (s0, v) in dim_copy_at:
+                    continue
                 target_t = int(skel_tok[bi, v])
                 target_a = int(skel_attr[bi, v])
                 # Find sounding pitch at s0
@@ -1806,18 +2313,29 @@ def generate_diminution(
     def _snap_pm():
         return (
             pm.pitch.copy(), pm.onset.copy(), pm.new.copy(), pm.prev2.copy(),
-            pm.oblig.copy(), pm.oblig_hard.copy(), pm.lastp.copy(), pm.rest_from.copy(),
-            pm.s,
+            pm.oblig.copy(), pm.oblig_hard.copy(), pm.sev_target.copy(),
+            pm.lastp.copy(), pm.rest_from.copy(), pm.s,
         )
 
     def _restore_pm(sn):
         (pm.pitch[:], pm.onset[:], pm.new[:], pm.prev2[:],
-         pm.oblig[:], pm.oblig_hard[:], pm.lastp[:], pm.rest_from[:], pm.s) = (
+         pm.oblig[:], pm.oblig_hard[:], pm.sev_target[:],
+         pm.lastp[:], pm.rest_from[:], pm.s) = (
             sn[0].copy(), sn[1].copy(), sn[2].copy(), sn[3].copy(),
-            sn[4].copy(), sn[5].copy(), sn[6].copy(), sn[7].copy(), sn[8],
+            sn[4].copy(), sn[5].copy(), sn[6].copy(),
+            sn[7].copy(), sn[8].copy(), sn[9],
         )
 
     # Generate bar by bar with 1-bar dead-end backtracking!
+    # Histories at committed bar boundaries. Retrying a bar starts from
+    # the same prefix, independent of any candidate rejected on the first pass.
+    motif_starts = {}
+    if K > 1 and motif_timing_weight:
+        num, den = meta["meter"]
+        prefix = MotifHistory(nv, 16 * num // den)
+        prefix.observe(p["grid"][:prompt_steps])
+        motif_starts[prompt_steps] = [prefix] * n_out
+    stats["motif_selection_changes"] = 0
     bar_snaps: dict[int, tuple] = {}
     bar_bt_cnt: dict[int, int] = {}
     first_gen_bar = None
@@ -1929,6 +2447,18 @@ def generate_diminution(
                             c_idx = cand - NOTE0
                             m_c = MIDI_LO + c_idx
                             m_eff = m_c
+                            # Never let sequence hard-copy bypass an active dissonance/7th resolution!
+                            if not _dim_seq_respects_obligation(
+                                int(pm.oblig[i, v]),
+                                bool(pm.oblig_hard[i, v]),
+                                int(pm.sev_target[i, v]),
+                                int(pm.pitch[i, v]),
+                                m_c,
+                                is_hold=False,
+                                on_beat=(s in step_to_beat),
+                                triad_pcs=plan_triad_s[s],
+                            ):
+                                continue
                             seq_soft_target[i] = cand
                             if pm.banned(i, v)[c_idx] or pm.hard_ban(i, v)[c_idx]:
                                 continue
@@ -1955,7 +2485,16 @@ def generate_diminution(
                                 continue
                         elif cand == hold and pm.pitch[i, v] >= 0:
                             m_eff = int(pm.pitch[i, v])
-                            if pm.oblig_hard[i, v]:
+                            if not _dim_seq_respects_obligation(
+                                int(pm.oblig[i, v]),
+                                bool(pm.oblig_hard[i, v]),
+                                int(pm.sev_target[i, v]),
+                                m_eff,
+                                m_eff,
+                                is_hold=True,
+                                on_beat=(s in step_to_beat),
+                                triad_pcs=plan_triad_s[s],
+                            ):
                                 continue
 
                         if m_eff is not None:
@@ -2188,21 +2727,75 @@ def generate_diminution(
                             if not (b_mask | rl_hb).all():
                                 b_mask = b_mask | rl_hb
 
-                    # Enforce beat-onset suspension / dissonance resolution (pm.oblig) as a hard
-                    # survival-checked mask: held beat dissonances (oblig==2) MUST step DOWN (-1/-2),
-                    # and struck beat dissonances (oblig==1) MUST leave by step (+/-1 or +/-2)!
-                    if pm.oblig[i, v] > 0 and pm.pitch[i, v] >= 0:
+                    # Enforce beat-onset suspension / dissonance & chordal-7th resolution (pm.oblig)
+                    # as a survival-checked mask:
+                    # - For chordal 7ths (pm.sev_target[i, v] >= 0), ALL FIVE authentic Baroque resolution
+                    #   modes are accepted (never false dead-ends!):
+                    #     1) Direct downward step (m7 - 1 or m7 - 2) [preferred via soft +1.6 logit pull]
+                    #     2) Ornamental / arpeggiated continuation inside the same 7th chord -> lands on m7-1/m7-2
+                    #     3) Common tone (m7 is now a consonant triad tone of plan_triad_s[s] -> HOLD allowed!)
+                    #     4) Passing upward (approached from below by step -> +1/+2 onto plan_triad_s[s])
+                    #     5) Transferred resolution (another decided voice already supplies (m7-1)%12 or (m7-2)%12)
+                    # - For non-7th held beat dissonances (oblig==2): step DOWN (-1/-2); struck (oblig==1): step (+/-1..2).
+                    m7_ob = int(pm.sev_target[i, v])
+                    if (pm.oblig[i, v] > 0 or m7_ob >= 0) and pm.pitch[i, v] >= 0:
                         pv_ob = int(pm.pitch[i, v])
                         d_ob = pm.cands - pv_ob
-                        if pm.oblig[i, v] == 2:
-                            ob_ban = ~((d_ob >= -2) & (d_ob <= -1))
+                        tr_now = plan_triad_s[s]
+                        if m7_ob >= 0:
+                            res_pcs_7 = {(m7_ob - 1) % 12, (m7_ob - 2) % 12}
+                            # 1) Direct / ornamental downward target (m7 - 1 or m7 - 2)
+                            sev_ok = (pm.cands >= m7_ob - 2) & (pm.cands <= m7_ob - 1)
+                            # Soft preference for direct/ornamental downward resolution
+                            logits[i, NOTE0:NOTE0 + N_NOTES][torch.tensor(sev_ok, device=dev)] += 1.6
+                            # 2) Ornamental / arpeggiated continuation while STILL inside the same 7th chord
+                            still_same_7 = (
+                                plan_sev_s[s] is not None and (m7_ob % 12) in plan_sev_s[s]
+                                and s not in step_to_beat
+                            )
+                            if still_same_7 and cp_now is not None:
+                                sev_ok |= (np.abs(d_ob) <= 5) & np.isin(pm.cands % 12, list(cp_now))
+                            # 3) Common tone: m7 is now a consonant triad tone of the new harmony -> HOLD stays open!
+                            is_common_tone = (
+                                pv_ob == m7_ob and tr_now is not None and (m7_ob % 12) in tr_now
+                                and (plan_sev_s[s] is None or (m7_ob % 12) not in plan_sev_s[s])
+                            )
+                            # 4) Passing upward (e.g. V4/3 -> I6): approached from below by step into triad tone
+                            p2_ob = int(pm.prev2[i, v])
+                            if p2_ob >= 0 and 1 <= (m7_ob - p2_ob) <= 2 and tr_now is not None:
+                                up_ok = (pm.cands >= m7_ob + 1) & (pm.cands <= m7_ob + 2) & np.isin(pm.cands % 12, list(tr_now))
+                                if not plan_dom7_s[max(0, s - 1)] or not (sev_ok & ~b_mask).any():
+                                    sev_ok |= up_ok
+                            # 5) Transferred resolution: another already-decided voice covers (m7-1)%12 or (m7-2)%12
+                            other_resolved_7 = any(
+                                w != v and pm.new[i, w] >= 0 and (int(pm.new[i, w]) % 12) in res_pcs_7
+                                and (cp_now is None or (int(pm.new[i, w]) % 12) in cp_now)
+                                for w in range(nv)
+                            )
+                            if other_resolved_7 and (tr_now is not None or cp_now is not None):
+                                rel_pcs = tr_now if tr_now is not None else cp_now
+                                sev_ok |= np.isin(pm.cands % 12, list(rel_pcs))
+                            ob_ban = ~sev_ok
+                            if not (b_mask | ob_ban).all():
+                                b_mask = b_mask | ob_ban
+                                held_ob = s - int(pm.onset[i, v])
+                                if mask[i, hold] == 0.0 and not still_same_7 and not is_common_tone and not other_resolved_7:
+                                    if s in step_to_beat and held_ob >= max(2, beat_steps // 2):
+                                        mask[i, hold] = float("-inf")
                         else:
-                            ob_ban = ~((np.abs(d_ob) >= 1) & (np.abs(d_ob) <= 2))
-                        if not (b_mask | ob_ban).all():
-                            b_mask = b_mask | ob_ban
-                            # Don't freeze a held suspension across an entire beat without resolving!
-                            if pm.oblig[i, v] == 2 and mask[i, hold] == 0.0 and (s - int(pm.onset[i, v])) >= max(2, beat_steps // 2):
-                                mask[i, hold] = float("-inf")
+                            ob_ban = _oblig_non_seventh_ban(
+                                pm.cands, pv_ob, int(pm.oblig[i, v]), b_mask,
+                                on_beat=(s in step_to_beat), chord_pcs=cp_now,
+                            )
+                            if ob_ban is not None:
+                                b_mask = b_mask | ob_ban
+                                held_ob = s - int(pm.onset[i, v])
+                                if mask[i, hold] == 0.0 and (
+                                    (s in step_to_beat and held_ob >= max(2, beat_steps // 2))
+                                    or (pm.oblig[i, v] == 2 and (cp_now is None or (pv_ob % 12) not in cp_now)
+                                        and held_ob >= max(2, beat_steps // 2))
+                                ):
+                                    mask[i, hold] = float("-inf")
 
                     # Off-beat & beat doubled leading-tone guard + minor-key chromatic flicker guard
                     # (stops G#3+G#4 doubled leading tones, D#4->D4 inside B:dom7, and descending #7->#6!)
@@ -2221,10 +2814,12 @@ def generate_diminution(
                                 b_mask = b_mask | lt_ban
                             if pm.pitch[i, v] >= 0 and (int(pm.pitch[i, v]) % 12 == lt_k) and mask[i, hold] == 0.0:
                                 mask[i, hold] = float("-inf")
-                        # 2) Minor-key dominant-3rd / chromatic inflection / III+ (b3 + #7) discipline
+                        # 2) Minor-key dominant-3rd / chromatic inflection / III+ (b3 + #7) / b6+#7 discipline
                         if min_k:
                             nat7_k = (kt_k + 10) % 12
                             b3_k = (kt_k + 3) % 12
+                            b6_k = (kt_k + 8) % 12
+                            nat6_k = (kt_k + 9) % 12
                             chrom_ban = np.zeros(N_NOTES, dtype=bool)
                             # Never sound b3 against #7 simultaneously (diminished 4th / III+ augmented triad!)
                             oth_pcs_k = {
@@ -2240,6 +2835,18 @@ def generate_diminution(
                                 chrom_ban |= (pm.cands % 12 == b3_k)
                                 if pm.pitch[i, v] >= 0 and (int(pm.pitch[i, v]) % 12 == b3_k) and mask[i, hold] == 0.0:
                                     mask[i, hold] = float("-inf")
+                            # Never sound b6 against #7 simultaneously (augmented 2nd clash like Ab2* vs B4 on G7!)
+                            # UNLESS the planned chord genuinely contains BOTH (i.e. vii°7!).
+                            cp_has_dim7_b6_lt = cp_now is not None and (b6_k in cp_now) and (lt_k in cp_now)
+                            if not cp_has_dim7_b6_lt:
+                                if b6_k in oth_pcs_k:
+                                    chrom_ban |= (pm.cands % 12 == lt_k)
+                                    if pm.pitch[i, v] >= 0 and (int(pm.pitch[i, v]) % 12 == lt_k) and mask[i, hold] == 0.0:
+                                        mask[i, hold] = float("-inf")
+                                if lt_k in oth_pcs_k:
+                                    chrom_ban |= (pm.cands % 12 == b6_k)
+                                    if pm.pitch[i, v] >= 0 and (int(pm.pitch[i, v]) % 12 == b6_k) and mask[i, hold] == 0.0:
+                                        mask[i, hold] = float("-inf")
                             # If planned chord contains the raised leading tone (e.g. V / V7 / vii°),
                             # block natural-7 (e.g. D♮ inside B:dom7, G♮ inside E:maj)!
                             if cp_now is not None and (lt_k in cp_now) and (nat7_k not in cp_now):
@@ -2250,6 +2857,13 @@ def generate_diminution(
                                     # Never descend #7 -> #6 in minor (e.g. G#3 -> F#3) or flicker #7 -> b7 on V!
                                     chrom_ban |= (pm.cands == pv_c - 2)
                                     if cp_now is not None and (lt_k in cp_now):
+                                        chrom_ban |= (pm.cands == pv_c - 1)
+                                elif (pv_c % 12) == nat7_k:
+                                    # Melodic minor descends via b7 -> b6, NOT b7 -> #6 (e.g. Bb4 -> A4 in Cm/Eb)
+                                    # unless #6 is a planned chord tone now or on the next beat!
+                                    if (cp_now is None or nat6_k not in cp_now) and (
+                                        next_beat_chord_s[s] is None or nat6_k not in next_beat_chord_s[s]
+                                    ):
                                         chrom_ban |= (pm.cands == pv_c - 1)
                             if chrom_ban.any() and not (b_mask | chrom_ban).all():
                                 b_mask = b_mask | chrom_ban
@@ -2337,6 +2951,22 @@ def generate_diminution(
                             bh_2v = np.isin(np.abs(pm.cands - oth_cur[0][1]) % 12, (2, 5, 6, 10))
                             if bh_2v.any() and not (b_mask | bh_2v).all():
                                 b_mask = b_mask | bh_2v
+                    else:
+                        # Off-beat out-of-key guard: block random off-beat accidentals (e.g. G#5 in D maj / Bmin)
+                        # while allowing all in-key notes, current planned chord tones, and approaching next-beat chord tones.
+                        if plan_key_s[s] is not None:
+                            ook_off = _offbeat_ook_ban(pm.cands, plan_key_s[s], cp_now, next_beat_chord_s[s])
+                            if ook_off.any() and not (b_mask | ook_off).all():
+                                b_mask = b_mask | ook_off
+
+                    # Unplanned 2-consecutive-semitone chromatic crawl guard (all steps):
+                    # blocks G->G#->A and B->Bb->A onto non-chord tones while preserving genuine Bach
+                    # chromatic progressions (lament basses, secondary dominants) landing on planned chord tones.
+                    crawl_ban = _chromatic_crawl_ban(
+                        pm.cands, int(pm.pitch[i, v]), int(pm.prev2[i, v]), cp_now
+                    )
+                    if crawl_ban.any() and not (b_mask | crawl_ban).all():
+                        b_mask = b_mask | crawl_ban
 
                     if oth_cur:
                         diss_any = np.zeros(N_NOTES, dtype=bool)
@@ -2379,6 +3009,22 @@ def generate_diminution(
                                 leap_diss = (np.abs(pm.cands - pv_d) > 2) & diss_any
                             if leap_diss.any() and not (b_mask | leap_diss).all():
                                 b_mask = b_mask | leap_diss
+
+                        # Pre-beat dissonance lookahead: on the subdivision before a beat onset,
+                        # avoid striking a dissonant/off-chord tone with no viable stepwise resolution
+                        # into the next beat's planned chord (respecting compass and next-beat forced voices).
+                        if (s + 1) in step_to_beat and plan_chord_s[s + 1] is not None:
+                            forced_nxt_p = [
+                                (wf, MIDI_LO + int(forced[s + 1, wf]) - NOTE0)
+                                for wf in range(nv)
+                                if wf != v and NOTE0 <= int(forced[s + 1, wf]) < NOTE0 + N_NOTES
+                                and not (is_ped_s and wf == nv - 1)
+                            ]
+                            pb_ban = _prebeat_trapped_diss_ban(
+                                pm.cands, diss_any, cp_now, plan_chord_s[s + 1], v, forced_nxt_p
+                            )
+                            if pb_ban.any() and not (b_mask | pb_ban).all():
+                                b_mask = b_mask | pb_ban
 
                     # 2b) Never form an unplanned augmented triad {0, 4, 8} (e.g. G#3 + C4 + E5 over E7!)
                     if len(oth_cur) >= 2 and cp_now is not None:
@@ -2427,6 +3073,56 @@ def generate_diminution(
                         if ml_ban.any() and not (b_mask | ml_ban).all():
                             b_mask = b_mask | ml_ban
 
+                    # Rule 1: Pre-cadence dominant beat MUST contain the cadence leading tone!
+                    if s in cad_dom_lt_s and v < nv - 1:
+                        cad_lt_s, _ = cad_dom_lt_s[s]
+                        has_lt_s = any(
+                            (int(pm.new[i, w]) if pm.new[i, w] != -2 else int(pm.pitch[i, w])) >= 0
+                            and ((int(pm.new[i, w]) if pm.new[i, w] != -2 else int(pm.pitch[i, w])) % 12) == cad_lt_s
+                            for w in range(nv) if w != v
+                        )
+                        if not has_lt_s:
+                            v_oi = order.index(v)
+                            is_last_free_upper = not any(
+                                order[oj2] < nv - 1 and int(forced[s, order[oj2]]) < 0
+                                for oj2 in range(v_oi + 1, nv)
+                            )
+                            is_lt_c = (pm.cands % 12) == cad_lt_s
+                            if is_last_free_upper:
+                                lt_ok = is_lt_c & ~b_mask
+                                if not lt_ok.any():
+                                    lt_ok = is_lt_c & ~(pm.banned(i, v) | c_mask) & (pm.cands >= 36) & (pm.cands <= 86)
+                                if not lt_ok.any():
+                                    lt_ok = is_lt_c & ~c_mask & (pm.cands >= 36) & (pm.cands <= 86)
+                                if lt_ok.any():
+                                    b_mask = ~lt_ok
+                                    if pm.pitch[i, v] < 0 or (int(pm.pitch[i, v]) % 12) != cad_lt_s:
+                                        mask[i, hold] = float("-inf")
+                                    mask[i, rest] = float("-inf")
+                            else:
+                                logits[i, NOTE0:NOTE0 + N_NOTES][torch.tensor(is_lt_c, device=dev)] += 4.0
+
+                    # Cadence resolution beat: PAC/final bass lands on tonic; leading tone resolves +1st to tonic!
+                    if s in cad_res_s:
+                        cad_kt_r, cad_lt_r, ctype_r = cad_res_s[s]
+                        if v == nv - 1 and ctype_r in ("PAC", "final"):
+                            is_kt_c = (pm.cands % 12) == cad_kt_r
+                            kt_ok = is_kt_c & ~b_mask
+                            if not kt_ok.any():
+                                kt_ok = is_kt_c & ~(pm.banned(i, v) | c_mask) & (pm.cands >= 36) & (pm.cands <= 86)
+                            if kt_ok.any():
+                                b_mask = ~kt_ok
+                                if pm.pitch[i, v] < 0 or (int(pm.pitch[i, v]) % 12) != cad_kt_r:
+                                    mask[i, hold] = float("-inf")
+                                mask[i, rest] = float("-inf")
+                        elif v < nv - 1 and pm.pitch[i, v] >= 0 and (int(pm.pitch[i, v]) % 12) == cad_lt_r:
+                            res_up = (pm.cands == int(pm.pitch[i, v]) + 1)
+                            if (res_up & ~b_mask).any():
+                                b_mask = b_mask | ~res_up
+                                mask[i, hold] = float("-inf")
+                                mask[i, rest] = float("-inf")
+
+                    # Rule 3: Final chord MUST keep the planned third (including Picardy third in minor)!
                     if final_chord is not None and s >= final_chord["from"]:
                         ok_pc = final_chord["bass"] if v == nv - 1 else final_chord["pcs"]
                         in_fc = np.array([((MIDI_LO + j) % 12) in ok_pc for j in range(N_NOTES)])
@@ -2443,6 +3139,37 @@ def generate_diminution(
                             mask[i, rest] = float("-inf")
                         elif v == nv - 1:
                             mask[i, rest] = float("-inf")
+                        if v < nv - 1 and fc_third_s3 is not None:
+                            oth_has_3 = any(
+                                (int(pm.new[i, w]) if pm.new[i, w] != -2 else int(pm.pitch[i, w])) >= 0
+                                and ((int(pm.new[i, w]) if pm.new[i, w] != -2 else int(pm.pitch[i, w])) % 12) == fc_third_s3
+                                for w in range(nv) if w != v
+                            )
+                            if not oth_has_3:
+                                is_3_c = (pm.cands % 12) == fc_third_s3
+                                if s > final_chord["from"] and pm.pitch[i, v] >= 0 and (int(pm.pitch[i, v]) % 12) == fc_third_s3:
+                                    # Sole holder of the planned third inside the final chord: stay on it!
+                                    if (is_3_c & ~b_mask).any():
+                                        b_mask = b_mask | ~is_3_c
+                                    elif (is_3_c & ~c_mask & (pm.cands >= 36) & (pm.cands <= 86)).any():
+                                        b_mask = ~(is_3_c & ~c_mask & (pm.cands >= 36) & (pm.cands <= 86))
+                                    mask[i, rest] = float("-inf")
+                                else:
+                                    v_oi = order.index(v)
+                                    is_last_free_upper = not any(
+                                        order[oj2] < nv - 1 and int(forced[s, order[oj2]]) < 0
+                                        for oj2 in range(v_oi + 1, nv)
+                                    )
+                                    if is_last_free_upper:
+                                        ok3 = is_3_c & ~b_mask
+                                        if not ok3.any():
+                                            ok3 = is_3_c & ~c_mask & (pm.cands >= 36) & (pm.cands <= 86)
+                                        if ok3.any():
+                                            b_mask = ~ok3
+                                            mask[i, hold] = float("-inf")
+                                            mask[i, rest] = float("-inf")
+                                    else:
+                                        logits[i, NOTE0:NOTE0 + N_NOTES][torch.tensor(is_3_c, device=dev)] += 3.5
 
                     # Hard-ban A -> A (same-pitch re-attack) AND A -> short space (rest <= 1 beat) -> A
                     # on free notes (normal A-B-A where B is a different note stays allowed!).
@@ -2555,6 +3282,23 @@ def generate_diminution(
                                 # Gentle directional momentum for graceful 2-4 note Bach phrases (lifts mean_run -> ~1.98!)
                                 same_step = (da_ml >= 1) & (da_ml <= 2) & (np.sign(d_ml) == np.sign(d0_ml))
                                 step_bias += np.where(same_step, 0.45 if is_bass_v else 0.65, 0.0)
+                        # Let a short passing figure settle before the same
+                        # step bias turns the whole free line into scales.
+                        if (held_ml <= max(1, beat_steps // 2)
+                                and not (pm.oblig[i, v] or pm.oblig_hard[i, v])
+                                and (s, v) not in dim_seq_at and (s, v) not in dim_copy_at
+                                and (s, v) not in step_hints
+                                and (not has_rrole or int(rrole_s[s, v]) < 4)):
+                            run = _recent_fast_steps(grid[i, :, v], forced[:, v], s, max(1, beat_steps // 2))
+                            if run >= 2:
+                                rscale = 0.55 if has_rrole else 1.0
+                                weight = rscale * (run - 1) * (1.6 if v == 0 else 0.85)
+                                step_bias[(da_ml >= 1) & (da_ml <= 2)] -= weight
+                                if cp_now:
+                                    third = (da_ml >= 3) & (da_ml <= 4)
+                                    step_bias[third & np.isin(pm.cands % 12, list(cp_now))] += 0.4 * weight
+                                    if pv_ml % 12 in cp_now:
+                                        logits[i, hold] += 0.65 * weight
                         logits[i, NOTE0:NOTE0 + N_NOTES] += torch.tensor(step_bias, device=dev)
                         # Break aperiodic narrow-cage oscillation: if the last 6+ free attacks in this
                         # voice stayed trapped inside a <=3 semitone span (e.g. {D#4, E4, F#4}),
@@ -2637,7 +3381,7 @@ def generate_diminution(
                                 logits[i, NOTE0:NOTE0 + N_NOTES] += torch.tensor(b_hit, device=dev)
                         bi_tt = int(beat_of_step[s])
                         st_b3 = int(skel_tok[bi_tt, v])
-                        if NOTE0 <= st_b3 < NOTE0 + N_NOTES:
+                        if NOTE0 <= st_b3 < NOTE0 + N_NOTES and (s, v) not in dim_copy_at:
                             sk_w = 1.8
                             if cp_now is not None and len(oth_cur) >= 2 and any(
                                 (a - c_pc) % 12 == 6 for a in cp_now for c_pc in cp_now
@@ -2695,8 +3439,9 @@ def generate_diminution(
                     )
                     bi_s = int(beat_of_step[s])
                     b_start_s = int(starts[bi_s])
-                    if not in_final_or_cad and mask[i, hold] == 0.0 and pm.pitch[i, v] >= 0 \
-                            and not pm.oblig[i, v] and not pm.oblig_hard[i, v]:
+                    if not has_rrole and not in_final_or_cad and mask[i, hold] == 0.0 and pm.pitch[i, v] >= 0 \
+                            and not pm.oblig[i, v] and not pm.oblig_hard[i, v] \
+                            and (s, v) not in dim_copy_at:
                         held_steps = s - int(pm.onset[i, v])
                         sa_v = int(skel_attr[bi_s, v])
                         st_v = int(skel_tok[bi_s, v])
@@ -2762,12 +3507,18 @@ def generate_diminution(
                     logits[:, NOTE0:NOTE0 + N_NOTES] += kb_dim[s]
                 if cb_dim is not None:
                     logits[:, NOTE0:NOTE0 + N_NOTES] += cb_dim[s]
-                # Returning Countersubject soft pull (p["copies"]): bends smoothly inside all hard rules!
+                # Returning Countersubject pull (p["copies"]): key-aware diatonic transposition +
+                # preserved rests/holds, strictly inside all hard contrapuntal rules!
                 dc_q = dim_copy_at.get((s, v))
                 if dc_q is not None:
                     src_sq, src_vq, sh_q, is_st_q = dc_q
                     for i in range(n_tot):
+                        sh_eff = _dim_resolve_shift(i, s, v)
                         t0_q = int(grid[i, src_sq, src_vq])
+                        if t0_q == rest:
+                            if mask[i, rest] == 0.0:
+                                logits[i, rest] += 5.5
+                            continue
                         t_snd_q = t0_q
                         if t_snd_q == hold:
                             for bk in range(src_sq - 1, -1, -1):
@@ -2776,15 +3527,19 @@ def generate_diminution(
                                     t_snd_q = tb
                                     break
                         if t0_q == hold and not is_st_q and mask[i, hold] == 0.0 and NOTE0 <= t_snd_q < NOTE0 + N_NOTES:
-                            m_exp_q = _in_scale(MIDI_LO + t_snd_q - NOTE0 + sh_q, sh_q, p, s)
+                            m_exp_q = cs_transpose_pitch(MIDI_LO + t_snd_q - NOTE0, p, src_sq, s, sh_eff)
                             if pm.pitch[i, v] == m_exp_q:
-                                logits[i, hold] += 3.5
+                                logits[i, hold] += 6.5
                             elif 36 <= m_exp_q <= 86:
-                                logits[i, NOTE0 + m_exp_q - MIDI_LO] += 4.5
+                                logits[i, NOTE0 + m_exp_q - MIDI_LO] += 7.0
                         elif NOTE0 <= t_snd_q < NOTE0 + N_NOTES:
-                            m_q = _in_scale(MIDI_LO + t_snd_q - NOTE0 + sh_q, sh_q, p, s)
+                            m_q = cs_transpose_pitch(MIDI_LO + t_snd_q - NOTE0, p, src_sq, s, sh_eff)
                             if 36 <= m_q <= 86:
-                                logits[i, NOTE0 + m_q - MIDI_LO] += 5.5
+                                # Keep strong beats consonant: full pull when in planned chord or off-beat
+                                pull_q = 8.0
+                                if s in step_to_beat and plan_chord_s[s] is not None and (m_q % 12) not in plan_chord_s[s]:
+                                    pull_q = 2.5
+                                logits[i, NOTE0 + m_q - MIDI_LO] += pull_q
                 # Baroque Fortspinnung (self-motivic 1-beat figure reuse within 4 bars, strictly soft inside masks!)
                 elif s not in step_to_beat and (s, v) not in dim_seq_at and (s, v) not in step_hints:
                     bi_f = int(beat_of_step[s])
@@ -2918,12 +3673,40 @@ def generate_diminution(
                 scores = [
                     bar_score_v2(grid[i, :s1_k], a0, s1_k, meta)
                     + skel_adherence_w * skel_adherence_cost(grid[i], b0_k, b1_k)
+                    + cs_invention_cost(grid[i], a0, s1_k, beat_steps, cs_span_s3)
+                    + cs_return_cost(
+                        grid[i], a0, s1_k, p, dim_copy_at,
+                        shift_override={
+                            k_ov: dim_copy_shifts[i][ci_ov]
+                            for k_ov, ci_ov in dim_copy_seg.items()
+                            if a0 <= k_ov[0] < s1_k and ci_ov in dim_copy_shifts[i]
+                        },
+                    )
+                    + rrole_adherence_cost(grid[i], a0, s1_k, beat_steps, rrole_s, forced)
+                    + _cadence_and_resolution_bar_cost(
+                        grid[i], a0, s1_k, starts, beat_steps, tonic,
+                        cad_dom_lt_s, final_chord, fc_third_s3,
+                        plan_chord_s, plan_sev_s, plan_dom7_s, forced,
+                    )
                     + harmony[j][0] + 12.0 * float(bar_dead_ends[i])
                     - select_lambda * lp_bar[i]
                     for j, i in enumerate(idx)
                 ]
                 bar_dead_ends[idx] += [bad for _, bad in harmony]
                 best_pos = int(np.argmin(scores))
+                if motif_starts:
+                    histories = [motif_starts[a0][gi].fork() for _ in idx]
+                    timing = [h.score(grid[i, a0:s1_k], fixed[a0:s1_k])
+                              for h, i in zip(histories, idx)]
+                    # A musical preference may only displace the baseline winner
+                    # if both the dead-end count and harmony cost are no worse.
+                    baseline = best_pos
+                    eligible = [j for j, i in enumerate(idx)
+                                if bar_dead_ends[i] <= bar_dead_ends[idx[baseline]]
+                                and harmony[j][0] <= harmony[baseline][0]]
+                    best_pos = min(eligible, key=lambda j: scores[j] - motif_timing_weight * timing[j])
+                    stats["motif_selection_changes"] += int(best_pos != baseline)
+                    motif_starts.setdefault(s1_k, [None] * n_out)[gi] = histories[best_pos]
                 best = idx[best_pos]
                 # Retry the preceding bar when the selected candidate has a dead end.
                 if (first_gen_bar is not None and bar_k > first_gen_bar
@@ -2946,6 +3729,7 @@ def generate_diminution(
                 for oi_c in others:
                     voice_figs[int(oi_c)] = [list(vf_v) for vf_v in voice_figs[int(best)]]
                     active_fig[int(oi_c)] = [None for _ in range(nv)]
+                    dim_copy_shifts[int(oi_c)] = dict(dim_copy_shifts[int(best)])
             if did_backtrack:
                 continue
         bar_k += 1

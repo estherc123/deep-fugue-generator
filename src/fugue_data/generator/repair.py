@@ -103,6 +103,10 @@ def repair(grid: np.ndarray, fixed: np.ndarray, kw: dict, bar: int, start: int =
     W["final_cadence"] = 20.0
     changed = 0
     n, nv = g.shape
+    final_third = None
+    if final_from is not None and final_pcs and bass_pcs:
+        fb = next(iter(bass_pcs))
+        final_third = next((pc for pc in final_pcs if (pc - fb) % 12 in (3, 4)), None)
     for _ in range(max_passes):
         hits = [h for h in check(g, start=start, final=True, fixed=fixed, **kw) if h[0] in FORBIDDEN]
         if not hits:
@@ -137,6 +141,15 @@ def repair(grid: np.ndarray, fixed: np.ndarray, kw: dict, bar: int, start: int =
                         ok = (bass_pcs if u == nv - 1 else final_pcs)
                         if m2 % 12 not in ok:
                             continue
+                        # Never drop the planned third from the final chord!
+                        if final_third is not None and (m % 12) == final_third and (m2 % 12) != final_third:
+                            snd_fc, _ = sounding(g)
+                            oth_has_3 = any(
+                                w != u and snd_fc[n0, w] >= 0 and (int(snd_fc[n0, w]) % 12) == final_third
+                                for w in range(nv)
+                            )
+                            if not oth_has_3:
+                                continue
                     g[n0, u] = NOTE0 + m2 - MIDI_LO
                     c, f = _cost(g, a, b, kw, W, chords=chords, beat_steps=beat_steps,
                                         fixed=fixed, pedal=pedal, beat_ends=beat_ends)

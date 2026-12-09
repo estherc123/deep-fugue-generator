@@ -135,6 +135,10 @@ class ParallelMask:
         # leaps land on a consonant chord tone (the owner: "never jump to a
         # dissonant note"): per step the planned chord's triad pcs, or None
         self.triad_at = None
+        # Optional planned full-chord pcs and chordal-7th pcs per step (for strict
+        # beat off-chord & chordal-7th downward stepwise resolution obligations)
+        self.chord_pcs_at = None
+        self.chord_seventh_at = None
         self.forced_row = None                          # written-in tokens at this step
         # harsh clashes (minor 2nd / major 7th / minor 9th): only as a passing
         # or neighbour note (in by step, out by step) or a held suspension
@@ -146,6 +150,9 @@ class ParallelMask:
         # a note leapt into that is dissonant: the voice's next note must move
         # by step, without exception (the owner's rule)
         self.oblig_hard = np.zeros((n_samples, nv), dtype=bool)
+        # active chordal-7th MIDI pitch awaiting Baroque resolution (-1 = none),
+        # preserved across intra-chord arpeggiation/ornamentation until chord change
+        self.sev_target = np.full((n_samples, nv), -1, dtype=np.int16)
         self.pedal = None
         self.ahead = None
         self.lastp = np.full((n_samples, nv), -1)       # pitch before a rest
@@ -172,38 +179,78 @@ class ParallelMask:
                     self.prev2[i, v] = -1
         self.new[:] = -2
         self.s = s
+        b = s - 1
+        cp_b = (self.chord_pcs_at[b] if (self.chord_pcs_at is not None and 0 <= b < len(self.chord_pcs_at)) else None)
+        sev_b = (self.chord_seventh_at[b] if (self.chord_seventh_at is not None and 0 <= b < len(self.chord_seventh_at)) else None)
+        on_pedal_b = (self.pedal is not None and 0 <= b < len(self.pedal) and self.pedal[b] == 2)
         for i in range(prev_tokens.shape[0]):
             for v in range(prev_tokens.shape[1]):
-                if NOTE0 <= int(prev_tokens[i, v]) < NOTE0 + N_NOTES or int(prev_tokens[i, v]) == STOI["REST"]:
+                tk_p = int(prev_tokens[i, v])
+                if NOTE0 <= tk_p < NOTE0 + N_NOTES or tk_p == STOI["REST"]:
                     self.oblig[i, v] = 0
                     self.oblig_hard[i, v] = False
-        b = s - 1
-        if b >= 0 and b % self.beat == 0 and not (self.pedal is not None and self.pedal[min(b, len(self.pedal) - 1)] == 2):
+                    m7_prev = int(self.sev_target[i, v])
+                    if m7_prev >= 0:
+                        if tk_p == STOI["REST"]:
+                            self.sev_target[i, v] = -1
+                        else:
+                            m_now = MIDI_LO + tk_p - NOTE0
+                            # Resolved directly/ornamentally down by step, or chord changed -> clear!
+                            still_same_7th = (sev_b is not None and (m7_prev % 12) in sev_b)
+                            if (-2 <= m_now - m7_prev <= -1) or (not still_same_7th):
+                                self.sev_target[i, v] = -1
+        if b >= 0 and b % self.beat == 0 and not on_pedal_b:
             for i in range(prev_tokens.shape[0]):
                 live = [v for v in range(prev_tokens.shape[1]) if self.pitch[i, v] >= 0]
                 if len(live) < 2:
                     continue
                 B = min(self.pitch[i, v] for v in live)
                 pcs = {int(self.pitch[i, v]) % 12 for v in live}
-                if len(pcs) == 4 and _is_seventh(pcs):
-                    continue
+                vert_sev = _seventh_pcs(pcs) if len(pcs) >= 3 else set()
+                sev_pcs_here = set(sev_b) if sev_b else vert_sev
+                is_7th_chord = bool(sev_pcs_here) or (len(pcs) == 4 and _is_seventh(pcs))
                 for v in live:
-                    x = self.pitch[i, v]
-                    if x != B and (x - B) % 12 in (1, 2, 5, 6, 10, 11):
+                    x = int(self.pitch[i, v])
+                    x_pc = x % 12
+                    # Rule: the 7th of a chord owes Baroque resolution (direct/orn/common/passing/transferred)
+                    if x_pc in sev_pcs_here:
+                        self.oblig[i, v] = 2
+                        self.sev_target[i, v] = x
+                        continue
+                    # Beat dissonance against the bass (2nd/4th/tritone/7th)
+                    if not is_7th_chord and x != B and (x - B) % 12 in (1, 2, 5, 6, 10, 11):
                         self.oblig[i, v] = 2 if self.onset[i, v] < b else 1
+                        continue
+                    # Beat off-chord note (e.g. soprano holding a 9th/4th/7th over a resolution triad!)
+                    if cp_b is not None and x_pc not in cp_b:
+                        self.oblig[i, v] = 2 if self.onset[i, v] < b else 1
+                        continue
+                    # Beat upper-voice 2nd/7th clash (even when consonant with the bass!)
+                    if not is_7th_chord and any(
+                        w != v and abs(x - int(self.pitch[i, w])) % 12 in (1, 2, 10, 11)
+                        and (x > int(self.pitch[i, w]) or self.onset[i, v] < b)
+                        for w in live
+                    ):
+                        self.oblig[i, v] = max(int(self.oblig[i, v]), 2 if self.onset[i, v] < b else 1)
         if self.diss_rules and b >= 0:
-            # off the beat too: a voice that has just struck a dissonance
-            # against any other voice must leave it by step
+            # off the beat too: a voice that has just struck a dissonance or chordal 7th
+            # against any other voice must leave it by step (and chordal 7th down by step!)
             for i in range(prev_tokens.shape[0]):
                 live = [v for v in range(prev_tokens.shape[1]) if self.pitch[i, v] >= 0]
                 if len(live) < 2:
                     continue
                 pcs = {int(self.pitch[i, v]) % 12 for v in live}
+                vert_sev = _seventh_pcs(pcs) if len(pcs) >= 3 else set()
+                sev_pcs_here = set(sev_b) if sev_b else vert_sev
                 low = min(self.pitch[i, w] for w in live)
                 for v in live:
                     if self.onset[i, v] != b:
                         continue
-                    x = self.pitch[i, v]
+                    x = int(self.pitch[i, v])
+                    if (x % 12) in sev_pcs_here and not on_pedal_b:
+                        self.oblig[i, v] = 2
+                        self.sev_target[i, v] = x
+                        continue
                     diss = any(w != v and (abs(x - self.pitch[i, w]) % 12 in (1, 2, 6, 10, 11)
                                            or (abs(x - self.pitch[i, w]) % 12 == 5 and low in (x, self.pitch[i, w])))
                                for w in live)
@@ -213,7 +260,15 @@ class ParallelMask:
                         self.oblig_hard[i, v] = True
                     if self.oblig[i, v] or (len(pcs) >= 3 and _is_seventh(pcs)):
                         continue
-                    if any(w != v and abs(x - self.pitch[i, w]) % 12 in (1, 2, 6, 10, 11) for w in live):
+                    # Do not force a planned chord tone off the chord just because another voice
+                    # struck a non-chord passing/neighbor tone against it (that other voice owes resolution).
+                    x_in_cp = cp_b is not None and (x % 12) in cp_b
+                    if any(
+                        w != v
+                        and abs(x - self.pitch[i, w]) % 12 in (1, 2, 6, 10, 11)
+                        and not (x_in_cp and (int(self.pitch[i, w]) % 12) not in cp_b)
+                        for w in live
+                    ):
                         self.oblig[i, v] = 1
 
     def forced_leaps(self, i: int, v: int) -> list:
@@ -242,8 +297,12 @@ class ParallelMask:
         c = self.cands
         pv = self.pitch[i, v]
         if self.oblig_hard[i, v] and pv >= 0:
-            d = np.abs(c - pv)
-            ban |= ~((d >= 1) & (d <= 2))
+            d = c - pv
+            if self.oblig[i, v] == 2:
+                ban |= ~((d >= -2) & (d <= -1))
+            else:
+                da = np.abs(d)
+                ban |= ~((da >= 1) & (da <= 2))
         nv = self.pitch.shape[1]
         now = [self.new[i, w] if self.new[i, w] != -2 else self.pitch[i, w] for w in range(nv) if w != v]
         low = min([x for x in now if x >= 0], default=10 ** 6)
@@ -311,7 +370,7 @@ class ParallelMask:
 
 
     def copy_from(self, src: int, dst: np.ndarray):
-        for a in (self.pitch, self.onset, self.new, self.prev2, self.oblig, self.oblig_hard, self.lastp, self.rest_from):
+        for a in (self.pitch, self.onset, self.new, self.prev2, self.oblig, self.oblig_hard, self.sev_target, self.lastp, self.rest_from):
             a[dst] = a[src]
 
     def melodic_rules(self, i: int, v: int, leap_penalty: float = 2.0,
@@ -494,6 +553,17 @@ def _is_seventh(pcs) -> bool:
             if {(r + t) % 12 for t in tones} == set(pcs):
                 return True
     return False
+
+
+def _seventh_pcs(pcs) -> set[int]:
+    """Return the unambiguous chordal 7th pitch class(es) for a 3- or 4-note 7th chord."""
+    s = set(pcs)
+    out = set()
+    for r in s:
+        for tones in ((0, 4, 7, 10), (0, 3, 6, 10), (0, 3, 7, 10), (0, 4, 7, 11)):
+            if {(r + t) % 12 for t in tones} == s:
+                out.add((r + tones[3]) % 12)
+    return out
 
 
 def _in_scale(m: int, T: int, p: dict, s: int) -> int:

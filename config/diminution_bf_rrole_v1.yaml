@@ -1,0 +1,37 @@
+# Stage 3 (Path 1): From-Scratch Fugue-Specialized Bass-First Diminution Transformer
+# with Per-Bar Per-Voice `rhythm_role` Conditioning (0=unknown, 1=rest,
+# 2=sustained, 3=steady_8ths, 4=active_16ths).
+# Trained 100% chorale-free on polyphonic Baroque fugues (3.0) + inventions/suites/sonatas (1.0),
+# so all 10 layers natively learn rhythmic voice independence from step 0.
+seed: 0
+voice_order: bass_first
+out: data/models/diminution_bf_rrole_v1.pt
+baroque: true
+labels: true
+rhythm_role: true
+rhythm_role_dropout: 0.15
+val_on_fugues: true
+skel_dropout: 0.08
+plan_dropout: 0.15
+corpus_weight:
+  fugue: 3.0
+  chorale: 0.0
+  other: 1.0
+
+model:
+  d: 512
+  layers: 10
+  heads: 8
+  ctx: 3072
+  dropout: 0.22
+
+optim:
+  lr: 2.5e-4
+  weight_decay: 0.1
+  warmup: 400
+  batch: 12
+  max_steps: 12000
+
+log_every: 100
+eval_every: 500
+patience: 6

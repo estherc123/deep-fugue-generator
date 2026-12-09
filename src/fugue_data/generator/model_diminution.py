@@ -28,6 +28,7 @@ import torch.nn as nn
 
 from .encode import FEATURES
 from .model import Block
+from .rhythm_roles import N_RHYTHM_ROLES
 from .skeleton import N_ATTRS
 
 SEG_SKEL = 4  # encode.SEG uses 1=prefix, 2=subject, 3=music; 4=skeleton
@@ -55,6 +56,11 @@ NEXT_FEATURES = {
     "to_cad": FEATURES["to_cad"],
     "cad_key": FEATURES["cad_key"],
     "pedal": FEATURES["pedal"],
+}
+
+NEXT_FEATURES_RROLE = {
+    **NEXT_FEATURES,
+    "rhythm_role": N_RHYTHM_ROLES,
 }
 
 

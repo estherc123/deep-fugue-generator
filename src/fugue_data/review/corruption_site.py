@@ -168,7 +168,9 @@ _TEMPLATE = r"""<!doctype html>
   .meta { color: var(--muted); font-size: 13px; }
   .desc { margin: 6px 0 10px; font-size: 14px; }
   .roll { margin-top: 10px; }
-  .rollhead { display: flex; align-items: center; gap: 10px; margin-bottom: 4px; }
+  .bar-diagram { display: block; width: 100%; height: auto; margin-top: 10px; border-radius: 6px; }
+  body.blind .card:not(.revealed) .diagram-link { display: none; }
+  .rollhead { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 4px; }
   .label { font-weight: 600; min-width: 92px; }
   .pos { font-family: ui-monospace, monospace; font-size: 12px; opacity: 0.85; }
   .roll canvas { cursor: col-resize; touch-action: none; }
@@ -221,6 +223,8 @@ const store = {
   set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} },
 };
 let filter = store.get("cb.filter", "all");
+const linkedSet = new URLSearchParams(location.search).get("set");
+if (OPS.some(([key]) => key === linkedSet)) filter = linkedSet;
 let blind = store.get("cb.blind", false);
 let picks = store.get("cb.picks", {});
 let current = null;   // {audio, canvas, item, side}
@@ -296,17 +300,21 @@ function stopAll(reset) {
     c.audio.pause();
     current = null;
     c.button.textContent = "▶ Play";
-    c.setPos(reset ? null : c.audio.currentTime / QSEC);
+    c.setPos(reset ? null : c.offsetQ + c.audio.currentTime / c.qsec);
   }
 }
 
 function tick() {
   if (!current) return;
-  current.show(Math.min(current.audio.currentTime / QSEC, current.item.lengthQ));
+  current.show(Math.min(current.offsetQ + current.audio.currentTime / current.qsec, current.item.lengthQ));
   if (!current.audio.paused) requestAnimationFrame(tick);
 }
 
 function rollFor(item, side, label) {
+  const qsec = item.quarterSeconds ?? QSEC;
+  if (side === "original" && item.referenceLengthQ !== undefined) {
+    item = { ...item, lengthQ: item.referenceLengthQ, bars: Math.ceil(item.referenceLengthQ / item.barQ) };
+  }
   const canvas = el("canvas");
   const audio = new Audio(`audio/${item.key}_${side}.wav`);
   audio.preload = "none";
@@ -319,22 +327,25 @@ function rollFor(item, side, label) {
     if (q === null) { readout.textContent = ""; return; }
     const bar = Math.floor(q / item.barQ), beat = (q - bar * item.barQ) + 1;
     readout.textContent = `${item.where || item.piece + " · " + item.title.split(" — ").pop()} · ${lab.textContent} · ` +
-      `bar ${bar + item.startBar} beat ${beat.toFixed(1)} · ${fmt(q * QSEC)}`;
+      `bar ${bar + item.startBar} beat ${beat.toFixed(1)} · ${fmt(q * qsec)}`;
   }
   function setPos(q) { posQ = q; show(q); }
-  const st = { audio, canvas, item, side, button, show, setPos };
+  const st = { audio, offsetQ: 0, qsec, canvas, item, side, button, show, setPos };
   function seekTo(q) {
-    if (audio.readyState >= 1) audio.currentTime = q * QSEC;
-    else audio.addEventListener("loadedmetadata", () => { audio.currentTime = q * QSEC; }, { once: true });
+    if (audio.readyState >= 1) audio.currentTime = q * qsec;
+    else audio.addEventListener("loadedmetadata", () => { audio.currentTime = q * qsec; }, { once: true });
   }
-  button.addEventListener("click", () => {
-    if (current && current.audio === audio) { stopAll(); return; }
+  function playFrom(from) {
     stopAll();
     current = st;
     button.textContent = "■ Stop";
-    const from = posQ !== null && posQ < item.lengthQ - 0.05 ? posQ : 0;
     seekTo(from);
-    audio.play(); requestAnimationFrame(tick);
+    audio.play().catch(() => { if (current === st) stopAll(); });
+  }
+  audio.addEventListener("playing", () => { if (current === st) requestAnimationFrame(tick); });
+  button.addEventListener("click", () => {
+    if (current && current.canvas === canvas) { stopAll(); return; }
+    playFrom(posQ !== null && posQ < item.lengthQ - 0.05 ? posQ : 0);
   });
   audio.addEventListener("ended", () => { if (current && current.audio === audio) stopAll(true); });
   function qAt(ev) {
@@ -346,34 +357,63 @@ function rollFor(item, side, label) {
   function move(ev) {
     const q = qAt(ev);
     if (current && current.audio === audio) { seekTo(q); show(q); posQ = q; }
-    else setPos(q);
+    else { if (current && current.canvas === canvas) stopAll(); setPos(q); }
   }
   canvas.addEventListener("pointerdown", ev => { dragging = true; canvas.setPointerCapture(ev.pointerId); move(ev); });
   canvas.addEventListener("pointermove", ev => { if (dragging) move(ev); });
   canvas.addEventListener("pointerup", () => { dragging = false; });
   canvas.addEventListener("pointercancel", () => { dragging = false; });
   const lab = el("span", { class: "label" }, label);
-  const wrap = el("div", { class: "roll" }, el("div", { class: "rollhead" }, button, lab, readout), canvas);
+  const controls = el("div", { class: "rollhead" }, button, lab);
+  if (item.cue) {
+    const bar = item.startBar + Math.floor(item.cue[0] / item.barQ);
+    const clip = new Audio(`audio/${item.key}_${side}_cue.wav`);
+    clip.preload = "none";
+    const cueState = { ...st, audio: clip, offsetQ: item.cue[0] };
+    clip.addEventListener("playing", () => { if (current === cueState) requestAnimationFrame(tick); });
+    clip.addEventListener("ended", () => {
+      if (current === cueState) { stopAll(); setPos(item.cue[1]); }
+    });
+    controls.append(el("button", { onclick: () => {
+      stopAll();
+      current = cueState;
+      button.textContent = "■ Stop";
+      clip.currentTime = 0;
+      setPos(item.cue[0]);
+      clip.play().catch(() => { if (current === cueState) stopAll(); });
+    } }, `Play bar ${bar} passage`));
+  }
+  controls.append(readout);
+  const wrap = el("div", { class: "roll" }, controls, canvas);
   wrap._redraw = () => show(posQ);
   wrap._label = lab;
   return wrap;
 }
 
 function card(item) {
-  const c = el("section", { class: "card", "data-op": item.op });
+  const c = el("section", { class: "card", "data-op": item.op, id: item.key });
   const verdict = el("span", { class: "verdict" });
   const head = el("div", { class: "head" },
     el("h2", {}, item.title),
     el("span", { class: "meta" },
       `${item.piece} · ${item.bars} bars from m. ${item.startBar} · ${item.meter} · ${item.split}`));
   const desc = el("p", { class: "desc" }, item.desc);
-  const rOrig = rollFor(item, "original", "Original");
-  const rCorr = rollFor(item, "corrupted", "Corrupted");
+  const [originalLabel, otherLabel] = item.trackLabels || ["Original", "Corrupted"];
+  const rOrig = rollFor(item, "original", originalLabel);
+  const rCorr = rollFor(item, "corrupted", otherLabel);
+  if (item.diagram) {
+    const image = el("img", { class: "bar-diagram", src: item.diagram.src, alt: item.diagram.alt, loading: "lazy" });
+    rCorr.append(el("a", { class: "diagram-link", href: item.diagram.src }, image));
+  }
   const rolls = el("div");
   const pick = el("div", { class: "pick" }, el("span", {}, "Which one is Bach?"));
   const pickBtn = (letter) => el("button", { onclick: () => choose(letter) }, letter);
   const reveal = el("button", { onclick: () => { c.classList.add("revealed"); layout(); } }, "Reveal");
-  pick.append(pickBtn("A"), pickBtn("B"), reveal, verdict);
+  if (item.trackLabels) {
+    pick.replaceChildren(reveal);
+  } else {
+    pick.append(pickBtn("A"), pickBtn("B"), reveal, verdict);
+  }
 
   function bachLetter() { return item.blindFlip ? "B" : "A"; }
   function choose(letter) {
@@ -388,10 +428,12 @@ function card(item) {
     let order = [rOrig, rCorr];
     if (blind && item.blindFlip) order = [rCorr, rOrig];
     if (blind) {
-      order[0]._label.textContent = "A" + (revealed ? (order[0] === rOrig ? " — Original" : " — Corrupted") : "");
-      order[1]._label.textContent = "B" + (revealed ? (order[1] === rOrig ? " — Original" : " — Corrupted") : "");
+      order.forEach((roll, i) => {
+        const name = roll === rOrig ? originalLabel : otherLabel;
+        roll._label.textContent = (i === 0 ? "A" : "B") + (revealed ? " — " + name : "");
+      });
     } else {
-      rOrig._label.textContent = "Original"; rCorr._label.textContent = "Corrupted";
+      rOrig._label.textContent = originalLabel; rCorr._label.textContent = otherLabel;
     }
     rolls.append(...order);
     if (item.key in picks && blind) {
@@ -406,6 +448,10 @@ function card(item) {
 }
 
 function updateScore() {
+  if (blind && filter !== "all" && DATA.filter(d => d.op === filter).every(d => d.trackLabels)) {
+    document.getElementById("score").textContent = "Listen to A and B, then reveal the versions.";
+    return;
+  }
   const keys = Object.keys(picks);
   const right = keys.filter(k => picks[k]).length;
   document.getElementById("score").textContent =
@@ -420,7 +466,7 @@ const filters = document.getElementById("filters");
 OPS.forEach(([k, label]) => {
   const n = k === "all" ? DATA.length : DATA.filter(d => d.op === k).length;
   const b = el("button", { "data-k": k }, `${label} (${n})`);
-  b.addEventListener("click", () => { filter = k; store.set("cb.filter", k); applyFilter(); });
+  b.addEventListener("click", () => { filter = k; store.set("cb.filter", k); applyFilter(); updateScore(); });
   filters.append(b);
 });
 

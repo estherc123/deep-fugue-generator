@@ -17,6 +17,7 @@ import argparse
 import json
 import random
 import shutil
+import wave
 from fractions import Fraction
 from pathlib import Path
 
@@ -30,6 +31,18 @@ from .sample import grid_to_score
 
 def _repo_root() -> Path:
     return Path(__file__).resolve().parents[3]
+
+
+def _publish_excerpt(source, target, begin, end, quarter_seconds=QUARTER_SECONDS):
+    with wave.open(str(source), "rb") as wav:
+        rate = wav.getframerate()
+        first, last = (round(q * quarter_seconds * rate) for q in (begin, end))
+        if last > wav.getnframes():
+            raise ValueError(f"Excerpt exceeds recording: {source}")
+        wav.setpos(first)
+        with wave.open(str(target), "wb") as clip:
+            clip.setparams(wav.getparams())
+            clip.writeframes(wav.readframes(last - first))
 
 
 def _compact(score: dict) -> list[list]:
@@ -112,18 +125,23 @@ def _changed(gen_grid: np.ndarray, forced: np.ndarray | None) -> list[list[int]]
 
 
 def build(sets: list[tuple[str, Path]], root: Path | None = None,
-          site: Path | None = None) -> Path:
+          site: Path | None = None, *, prepend: bool = False) -> Path:
     root = root or _repo_root()
     site = site or root / "data" / "review" / "corruption_site"
     corpus = {p["piece_id"]: p for p in load_corpus(root, baroque=True, detect_entries=False)}
     rng = random.Random(5)
     items = []
     (site / "audio").mkdir(parents=True, exist_ok=True)
-    dirs = [(label, d) for label, base in sets
-            for d in sorted((root / base).iterdir()) if (d / "meta.json").exists()]
+    dirs = []
+    for label, base in sets:
+        folder = root / base
+        pieces = [folder] if (folder / "meta.json").is_file() else sorted(folder.iterdir())
+        dirs.extend((label, d) for d in pieces if (d / "meta.json").is_file())
     for label, d in dirs:
         pid = d.name
         meta = json.loads((d / "meta.json").read_text())
+        listing = d / "listening.json"
+        presentation = json.loads(listing.read_text()) if listing.is_file() else {}
         if pid not in corpus:
             import re
             pid = meta.get("subject_from") or re.sub(r"_s\d+$", "", pid)
@@ -140,9 +158,6 @@ def build(sets: list[tuple[str, Path]], root: Path | None = None,
             ref_grid = np.where(forced >= 0, forced, STOI["REST"]).astype(np.int16)
             meter_tok = "METER_{}_{}".format(*meta["meter"])
             corpus_name = "fugue"
-            if not (d / "bach.wav").exists():
-                from ..review.export_audio import render_wav
-                render_wav(grid_to_score(ref_grid, pid), d / "bach.wav")
         bach = _compact(grid_to_score(ref_grid, pid))
         length_q = meta["n_steps"] / STEPS_PER_Q
         bar_q = float(Fraction(4 * int(meter_tok.split("_")[1]), int(meter_tok.split("_")[2])))
@@ -151,9 +166,32 @@ def build(sets: list[tuple[str, Path]], root: Path | None = None,
             if not f.exists():
                 break
             key = f"gen_{label}_{d.name}_{k}".replace(" ", "_")
-            shutil.copy(d / "bach.wav", site / "audio" / f"{key}_original.wav")
-            shutil.copy(d / f"generated_{k}.wav", site / "audio" / f"{key}_corrupted.wav")
+            sample = presentation.get(str(k), {})
+            reference = sample.get("reference")
+            recording = d / sample.get("audio", f"generated_{k}.wav")
+            qsec = 60 / sample["bpm"] if "bpm" in sample else QUARTER_SECONDS
+            reference_path = site / "audio" / f"{key}_original.wav"
+            original_audio = d / "bach.wav"
+            original_notes = bach
             g = np.load(f)
+            subject_reference = reference and reference.get("type") == "subject"
+            if subject_reference:
+                prompt_q = meta["prompt_quarters"]
+                original_notes = _compact(grid_to_score(g[:int(prompt_q * STEPS_PER_Q)], pid))
+                _publish_excerpt(recording, reference_path, 0, prompt_q, qsec)
+            elif reference:
+                src = d / reference["folder"] / f"generated_{int(reference['version'])}"
+                other_grid = np.load(src.with_suffix(".npy"))
+                if other_grid.shape != (meta["n_steps"], meta["voices"]):
+                    raise ValueError(f"Comparison grid differs in length or voices: {src}")
+                original_notes = _compact(grid_to_score(other_grid, pid))
+                original_audio = src.parent / reference.get("audio", src.with_suffix(".wav").name)
+            elif pid not in corpus and not original_audio.exists():
+                from ..review.export_audio import render_wav
+                render_wav(grid_to_score(ref_grid, pid), original_audio)
+            if not subject_reference:
+                shutil.copy(original_audio, reference_path)
+            shutil.copy(recording, site / "audio" / f"{key}_corrupted.wav")
             gen = _compact(grid_to_score(g, pid))
             items.append({
                 "key": key, "op": label, "title": f"{label} — generated version {k}",
@@ -165,10 +203,34 @@ def build(sets: list[tuple[str, Path]], root: Path | None = None,
                 "spanVoice": None,
                 "desc": _desc(label, pid, meta, (d / "plan.txt").read_text()
                               if (d / "plan.txt").exists() else None),
-                "pairId": key, "original": bach, "corrupted": gen,
+                "pairId": key, "original": original_notes, "corrupted": gen,
                 "changed": _changed(g, forced),
                 "blindFlip": rng.random() < 0.5,
             })
+            if reference:
+                items[-1]["trackLabels"] = [reference["label"], sample["label"]]
+            if subject_reference:
+                items[-1]["referenceLengthQ"] = prompt_q
+            if "bpm" in sample:
+                items[-1]["quarterSeconds"] = qsec
+            if "cue" in sample:
+                begin, end = sample["cue"]
+                if not 0 <= begin < end <= length_q:
+                    raise ValueError(f"Invalid playback cue for {key}")
+                for side in ("original", "corrupted"):
+                    audio_dir = site / "audio"
+                    _publish_excerpt(audio_dir / f"{key}_{side}.wav",
+                                     audio_dir / f"{key}_{side}_cue.wav", begin, end, qsec)
+                items[-1]["cue"] = [begin, end]
+            for field in ("title", "desc"):
+                if field in sample:
+                    items[-1][field] = sample[field]
+            if diagram := sample.get("diagram"):
+                source = d / diagram["file"]
+                asset = Path("diagrams") / f"{key}{source.suffix}"
+                (site / asset.parent).mkdir(exist_ok=True)
+                shutil.copyfile(source, site / asset)
+                items[-1]["diagram"] = {"src": asset.as_posix(), "alt": diagram["alt"]}
     html = _TEMPLATE
     swaps = [
         ("<title>Corrupted Bach Pairs</title>", "<title>Generator Samples</title>"),
@@ -176,11 +238,9 @@ def build(sets: list[tuple[str, Path]], root: Path | None = None,
         ("Each pair is a real Bach window and a copy damaged by one operator. Both\n"
          "  sides pass the same hard counterpoint rules, so the damage is musical, not\n"
          "  rule-breaking.",
-         "Bach's fugue on top; below, a generated version of the same fugue from the "
-         "same opening and the same form plan. The shaded region is generated. "
-         "Outlined notes are subject entries written in from the plan (v2); "
-         "everything else is the model."),
-        ('"Corrupted"', '"Generated"'), (" — Corrupted", " — Generated"),
+         "Play either recording or click its piano roll to seek. The track labels identify "
+         "the versions. Outlined notes show attacks fixed by the plan."),
+        ('"Corrupted"', '"Generated"'),
         ("corrupted span", "generated region"),
         ("note not in the original", "subject entry from the plan"),
         ('cb.', 'gen.'),
@@ -190,19 +250,35 @@ def build(sets: list[tuple[str, Path]], root: Path | None = None,
         html = html.replace(a, b)
     start = html.index("const OPS = [")
     end = html.index("];", start) + 2
-    ops = [["all", "All"]] + [[lab, lab] for lab, _ in sets]
+    labels = dict.fromkeys(lab for lab, _ in sets)
+    ops = [["all", "All"]] + [[lab, lab] for lab in labels]
+    page = site / "generator.html"
+    if prepend and page.exists():
+        previous = page.read_text()
+        def published(name):
+            marker = f"const {name} = "
+            return json.JSONDecoder().raw_decode(previous, previous.index(marker) + len(marker))[0]
+        new_keys = {item["key"] for item in items}
+        items.extend(item for item in published("DATA") if item["key"] not in new_keys)
+        ops.extend(op for op in published("OPS") if op[0] != "all" and op[0] not in labels)
     html = html[:start] + f"const OPS = {json.dumps(ops)};" + html[end:]
     html = (html.replace("__DATA__", json.dumps(items, separators=(",", ":")))
             .replace("__QSEC__", str(QUARTER_SECONDS)))
-    (site / "generator.html").write_text(html)
-    return site / "generator.html"
+    from tempfile import NamedTemporaryFile
+    with NamedTemporaryFile(mode="w", dir=site, delete=False) as tmp:
+        tmp.write(html)
+    staged = Path(tmp.name)
+    staged.chmod(page.stat().st_mode & 0o777 if page.exists() else 0o644)
+    staged.replace(page)
+    return page
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("sets", nargs="+", help="label=folder of sample directories")
+    ap.add_argument("sets", nargs="+", help="label=sample directory or folder of sample directories")
+    ap.add_argument("--prepend", action="store_true", help="Add these samples before the existing catalog")
     args = ap.parse_args(argv)
-    print(build([tuple(x.split("=", 1)) for x in args.sets]))
+    print(build([tuple(x.split("=", 1)) for x in args.sets], prepend=args.prepend))
     return 0
 
 

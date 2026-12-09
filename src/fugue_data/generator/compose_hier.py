@@ -28,16 +28,60 @@ import torch
 from ..review.export_audio import render_wav
 from ..review.render import write_midi
 from .compose2 import audit_grid
-from .encode import STEPS_PER_Q, load_corpus
+from .encode import STEPS_PER_Q, STOI, load_corpus
 from .form_planner import describe, plan_piece, subject_from_piece
 from .model_diminution import load_diminution_model
 from .model_skeleton import load_skeleton_model
 from .repair import repair
 from .sample import first_entry_end, grid_to_score, plan_tokens
-from .sample_hier import generate_diminution, generate_skeleton
+from .sample_hier import forced_tokens_for_piece, generate_diminution, generate_skeleton
 from .skeleton import piece_beat_data, skeleton_to_grid
 
 ROOT = Path(__file__).resolve().parents[3]
+
+
+def oracle_form_for_piece(p: dict, bd: dict) -> dict:
+    """Build a lightweight form dict for oracle pieces including first-entry silence schedule.
+
+    Derives each voice's first sounding / annotated-entry onset so Stage 3
+    decoding, repair, and saved ``forced.npy`` keep voices silent before their
+    first exposition entry while preserving every annotated entry note.
+    """
+    n, nv = int(p["n_steps"]), int(p["nv"])
+    meter = (4, 4) if p["meter_tok"] == "METER_other" else tuple(int(x) for x in p["meter_tok"].split("_")[1:3])
+    bar = int(Fraction(4 * meter[0], meter[1]) * STEPS_PER_Q)
+    rest = STOI["REST"]
+    grid = p.get("grid")
+    pnote = p.get("pnote") if p.get("has_plan") else None
+
+    entries = []
+    for v in range(nv):
+        cands = []
+        if grid is not None:
+            g_nz = np.flatnonzero(grid[:, v] != rest)
+            if len(g_nz):
+                cands.append(int(g_nz[0]))
+        if pnote is not None:
+            p_nz = np.flatnonzero(pnote[:, v] >= 2)
+            if len(p_nz):
+                cands.append(int(p_nz[0]))
+        if cands:
+            entries.append({"voice": v, "start": min(cands), "section": "exposition"})
+    entries.sort(key=lambda e: (e["start"], e["voice"]))
+    for idx, e in enumerate(entries):
+        e["kind"] = "subject" if idx % 2 == 0 else "answer"
+
+    prompt = first_entry_end(p) if p.get("has_plan") else 0
+    s_first = entries[0]["start"] if entries else 0
+    subj_steps = max(0, prompt - s_first) if prompt > s_first else 0
+    expo_end = min(n, (entries[-1]["start"] + subj_steps) if entries else prompt)
+    sections = [{"type": "exposition", "start": 0, "end": expo_end}] if expo_end > 0 else []
+
+    return {
+        "meter": list(meter), "bar": bar, "beat": bd["beat_steps"],
+        "mode": p["mode"], "tonic": p["tonic"], "nv": nv, "n_steps": n,
+        "entries": entries, "subject_steps": subj_steps, "sections": sections,
+    }
 
 
 def _save_outputs(out: Path, name: str, p: dict, grids: np.ndarray,
@@ -48,7 +92,8 @@ def _save_outputs(out: Path, name: str, p: dict, grids: np.ndarray,
     n = int(p["n_steps"])
     tonic, mode = int(p["tonic"]), p["mode"]
     bd = piece_beat_data(p)
-    fixed = plan_tokens(p) >= 0 if p.get("has_plan") else np.zeros((n, p["nv"]), dtype=bool)
+    forced_arr = forced_tokens_for_piece(p)
+    fixed = forced_arr >= 0
     keys = [((tonic + (int(kk) - 1) // 2) % 12, bool((int(kk) - 1) % 2)) if kk > 0
             else (tonic, mode == "minor") for kk in p["key"]]
     meter = tuple(p["form"]["meter"]) if p.get("form") else (
@@ -83,7 +128,7 @@ def _save_outputs(out: Path, name: str, p: dict, grids: np.ndarray,
         render_wav(grid_to_score(sg, f"{name}:skel{k + 1}"), out / f"skeleton_{k + 1}.wav")
         np.save(out / f"skeleton_{k + 1}.npy", np.stack([st, sa], axis=-1))
 
-    np.save(out / "forced.npy", plan_tokens(p) if p.get("has_plan") else np.full((n, p["nv"]), -1, dtype=np.int64))
+    np.save(out / "forced.npy", forced_arr)
     np.save(out / "plan_key.npy", p["key"])
     (out / "plan.json").write_text(json.dumps({
         "copies": p.get("copies", []), "sequences": p.get("sequences", []),
@@ -126,15 +171,13 @@ def compose_hierarchical(args):
                  if x["piece_id"] == args.oracle_piece)
         bd = piece_beat_data(p)
         prompt = first_entry_end(p) if p.get("has_plan") else 0
-        # Attach a lightweight form dict for audit_grid compatibility
-        meter = (4, 4) if p["meter_tok"] == "METER_other" else tuple(int(x) for x in p["meter_tok"].split("_")[1:3])
-        bar = int(Fraction(4 * meter[0], meter[1]) * STEPS_PER_Q)
-        p["form"] = {"meter": list(meter), "bar": bar, "beat": bd["beat_steps"],
-                     "mode": p["mode"], "tonic": p["tonic"], "nv": p["nv"], "n_steps": p["n_steps"]}
+        # Attach form dict with oracle first-entry schedule so pre-entry silence is enforced
+        p["form"] = oracle_form_for_piece(p, bd)
         grids, dstats = generate_diminution(
             dim_model, p, bd["skel_tok"], bd["skel_attr"], prompt,
             n_samples=args.samples, dev=dev, temperature=args.dim_temp,
             skel_guidance=args.skel_guidance, bar_select=args.bar_select,
+            motif_timing_weight=args.motif_timing_weight,
             skel_adherence_w=args.skel_adherence, seed=args.seed, bd=bd,
         )
         name = args.name or f"{args.oracle_piece}_oracle_s{args.seed}"
@@ -196,6 +239,7 @@ def compose_hierarchical(args):
             dim_model, p, skel_toks[k], skel_attrs[k], prompt_steps,
             n_samples=1, dev=dev, temperature=args.dim_temp,
             skel_guidance=args.skel_guidance, bar_select=args.bar_select,
+            motif_timing_weight=args.motif_timing_weight,
             skel_adherence_w=args.skel_adherence, seed=args.seed * 100 + k, bd=bd,
         )
         grids.append(g_k[0])
@@ -246,10 +290,12 @@ def main(argv=None) -> int:
     ap.add_argument("--samples", type=int, default=2)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--groups", type=int, default=None)
-    ap.add_argument("--motives", action="store_true", help="include legacy form_planner episode motives (off by default)")
-    ap.add_argument("--varied-motives", action="store_true",
-                    help="Stage 1 motivic variations, 3-4-step sequences, & history-decay scheduler")
+    ap.add_argument("--motives", action="store_true", help="use legacy episode motives")
+    ap.add_argument("--varied-motives", action=argparse.BooleanOptionalAction, default=None,
+                    help="develop subject fragments across episodes (default)")
     ap.add_argument("--skel-temp", type=float, default=0.85)
+    ap.add_argument("--motif-timing-weight", type=float, default=0.5,
+                    help="Weight of the learned WTC motif timing reward in bar selection (0 disables)")
     ap.add_argument("--dim-temp", type=float, default=0.85)
     ap.add_argument("--plan-guidance", type=float, default=1.25)
     ap.add_argument("--skel-guidance", type=float, default=1.0)
@@ -262,6 +308,8 @@ def main(argv=None) -> int:
     ap.add_argument("--name", default=None)
     ap.add_argument("--out", default="data/review/smoke_hier")
     args = ap.parse_args(argv)
+    if args.varied_motives is None:
+        args.varied_motives = not args.motives
     compose_hierarchical(args)
     return 0
 

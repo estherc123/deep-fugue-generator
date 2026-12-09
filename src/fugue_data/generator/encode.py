@@ -411,7 +411,8 @@ def prefix_tokens(p: dict, tonic: int, plan: bool) -> list[int]:
 
 
 def load_corpus(root: Path, detect_entries: bool = True, baroque: bool = False,
-                labels: bool = False, exclude_sources: tuple = ()) -> list[dict]:
+                labels: bool = False, exclude_sources: tuple = (),
+                splits: tuple = ()) -> list[dict]:
     """All pieces. Fugues without labels get entries from the detector.
 
     baroque: also the expanded corpus (manifests/baroque_splits.jsonl), pieces
@@ -431,6 +432,8 @@ def load_corpus(root: Path, detect_entries: bool = True, baroque: bool = False,
                 rows.append((root / "data" / "canonical_baroque" / f"{r['piece_id']}.json", r))
     out = []
     for f, row in rows:
+        if splits and row["split"] not in splits:
+            continue
         if not f.exists():
             continue
         score = json.loads(f.read_text())
